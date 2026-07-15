@@ -1,7 +1,7 @@
 ﻿# 爱游 — 开发变更记录
 
-> 文档版本：v1.1
-> 最后更新：2026-06-01
+> 文档版本：v1.2
+> 最后更新：2026-07-15
 > 项目仓库：`E:\develop\workplace\project\travel`
 
 ---
@@ -204,6 +204,40 @@ travel/
 ---
 
 ## 5. 变更日志
+
+### [v0.3.0] — 2026-07-15
+
+> 完成“心之所向”品牌视觉 v1：以深海青、自然绿、陶土橙和暖纸色建立统一设计系统，将 Web 从传统科技后台升级为现代、温暖、松弛且可信赖的旅行产品体验。
+
+#### 新增
+
+- 新增品牌标识资产 `web/public/brand/aiyou-mark.png`，用于 favicon、导航、登录页、聊天头像、路书与地图空状态
+- 新增品牌视觉规范 `docs/brand-spec.md`，记录品牌意象、色彩、字体、间距、圆角、阴影和动效原则
+- 新增全局设计令牌与 `prefers-reduced-motion` 支持
+
+#### 变更
+
+- 完成 Chat、Trips、Trip Detail、Login、Profile、Roadbook、Discover Routes、POI Search、Content Sources、Crawl Manager 十个主要页面的视觉统一
+- 完成 TripCard、ChatBubble、TripMap 核心组件的品牌化改造
+- 将旧科技蓝、紫粉渐变和彩虹数据色板收敛为品牌色及低饱和派生色
+- 移除 Emoji 图标替代方案，统一使用品牌资产与文字标签
+- 将 `scrollIntoView` 替换为 iframe 预览环境安全的 `window.scrollTo`
+- Naive UI 主题色、表单、按钮、卡片和交互状态同步品牌设计令牌
+
+#### 验证
+
+| 项目 | 结果 |
+|------|------|
+| `vue-tsc -b` | ✅ 通过 |
+| Vite 生产构建 | ✅ 2898 个模块构建成功 |
+| 390 / 768 / 1440 响应式检查 | ✅ 无横向溢出 |
+| 登录页浏览器控制台 | ✅ 无 warning / error |
+| 旧色值、指定 Emoji、`scrollIntoView` 审计 | ✅ 零残留 |
+
+#### 当前结论
+
+- Web 视觉 v1 已覆盖全部主要页面和核心组件
+- 当前非阻塞遗留为主包约 1.449 MB 的拆包优化，以及正式 Logo 的人工矢量化
 
 ### [v0.2.5] — 2026-06-01
 
@@ -1178,7 +1212,7 @@ $$;
 
 ```env
 # LLM（已配置）
-ANTHROPIC_API_KEY=50d8ec36...
+ANTHROPIC_API_KEY=<请在本地配置>
 ANTHROPIC_BASE_URL=https://open.bigmodel.cn/api/anthropic
 MODEL_ID=glm-5.1
 
