@@ -1,0 +1,66 @@
+use_default_settings: true
+
+general:
+  instance_name: "AiYou Content Discovery"
+
+server:
+  secret_key: "aiyou-searxng-change-me-in-production"
+  limiter: false
+  image_proxy: true
+
+search:
+  safe_search: 0
+  default_lang: "zh-CN"
+  formats:
+    - html
+    - json
+    - rss
+
+outgoing:
+  request_timeout: 15
+  max_request_timeout: 30
+
+engines:
+  # ── 中国可用引擎 ──
+  - name: bing
+    engine: bing
+    shortcut: bi
+    disabled: false
+    timeout: 15
+
+  - name: baidu
+    engine: baidu
+    shortcut: bd
+    disabled: false
+    timeout: 15
+
+  - name: wikipedia
+    engine: wikipedia
+    shortcut: wp
+    disabled: false
+    timeout: 10
+
+  # ── 中国不可用引擎（禁用） ──
+  - name: google
+    engine: google
+    disabled: true
+
+  - name: duckduckgo
+    engine: duckduckgo
+    disabled: true
+
+  - name: brave
+    engine: brave
+    disabled: true
+
+  - name: startpage
+    engine: startpage
+    disabled: true
+
+  - name: qwant
+    engine: qwant
+    disabled: true
+
+  - name: mojeek
+    engine: mojeek
+    disabled: true
