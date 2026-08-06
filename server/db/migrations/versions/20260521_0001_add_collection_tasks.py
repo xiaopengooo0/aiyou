@@ -72,3 +72,7 @@ def downgrade() -> None:
     op.drop_index("idx_collection_tasks_type", table_name="collection_tasks")
     op.drop_index("idx_collection_tasks_status", table_name="collection_tasks")
     op.drop_table("collection_tasks")
+
+    bind = op.get_bind()
+    _ENUM_TASK_STATUS.drop(bind, checkfirst=True)
+    _ENUM_TASK_TYPE.drop(bind, checkfirst=True)

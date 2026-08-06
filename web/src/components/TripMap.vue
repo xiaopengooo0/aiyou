@@ -18,15 +18,16 @@
         <span class="meta-value">{{ pois.length }} 个</span>
       </div>
     </div>
-    <div v-if="loadError" class="map-placeholder">
+    <div v-if="displayedMapError" class="map-placeholder">
       <img class="placeholder-icon" src="/brand/aiyou-mark.png" alt="" />
-      <span>地图加载失败：{{ loadError }}</span>
+      <span>地图加载失败：{{ displayedMapError }}</span>
+      <button class="map-retry-button" type="button" @click="initializeMap">重新加载</button>
     </div>
     <div v-else-if="!hasCoordinates" class="map-placeholder">
       <img class="placeholder-icon" src="/brand/aiyou-mark.png" alt="" />
       <span>暂无坐标数据，服务端会在打开详情时自动补全</span>
     </div>
-    <div v-else class="map-viewport">
+    <div v-show="!displayedMapError && hasCoordinates" class="map-viewport">
       <div ref="mapContainer" class="map-container"></div>
 
       <!-- Day-color legend -->
@@ -106,6 +107,8 @@ const emit = defineEmits<{
 // ── State ──
 const mapContainer = ref<HTMLDivElement | null>(null)
 const { loadAMap, loadError } = useAMap()
+const mapError = ref<string | null>(null)
+const displayedMapError = computed(() => mapError.value || loadError.value)
 let mapInstance: any = null
 let overlays: any[] = []
 const overlayBySegment = new Map<string, any[]>()
@@ -520,13 +523,32 @@ function highlightSegmentByDay(dayNum: number) {
 // Expose for parent
 defineExpose({ highlightSegment, clearHighlight })
 
+function destroyMap() {
+  if (mapInstance) {
+    mapInstance.destroy()
+    mapInstance = null
+  }
+  overlays = []
+  overlayBySegment.clear()
+}
+
+function readableMapError(error: unknown): string {
+  if (error instanceof Error && error.message) return error.message
+  return '地图初始化异常，请检查浏览器控制台和高德 JS API 配置'
+}
+
 // ── Map initialization ──
-onMounted(async () => {
+async function initializeMap() {
   if (!hasCoordinates.value) return
+
+  mapError.value = null
+  destroyMap()
 
   try {
     const AMap = await loadAMap()
-    if (!mapContainer.value) return
+    if (!mapContainer.value) {
+      throw new Error('地图容器尚未就绪')
+    }
 
     mapInstance = new AMap.Map(mapContainer.value, {
       zoom: 6,
@@ -589,18 +611,19 @@ onMounted(async () => {
     if (overlays.length > 0) {
       mapInstance.setFitView(overlays, false, [60, 60, 60, 60])
     }
-  } catch {
-    // loadError will be set by useAMap
+  } catch (error) {
+    // SDK loading errors are reported by useAMap; initialization errors land here.
+    if (!loadError.value) mapError.value = readableMapError(error)
+    console.error('[TripMap] initialization failed:', error)
   }
+}
+
+onMounted(() => {
+  void initializeMap()
 })
 
 onBeforeUnmount(() => {
-  if (mapInstance) {
-    mapInstance.destroy()
-    mapInstance = null
-  }
-  overlays = []
-  overlayBySegment.clear()
+  destroyMap()
 })
 </script>
 
@@ -668,6 +691,21 @@ onBeforeUnmount(() => {
 
 .placeholder-icon {
   font-size: 32px;
+}
+
+.map-retry-button {
+  min-height: 34px;
+  padding: 6px 14px;
+  border: 1px solid var(--color-border, #d1d5db);
+  border-radius: 10px;
+  background: var(--color-surface, #fff);
+  color: var(--color-primary, #234c5a);
+  font: inherit;
+  cursor: pointer;
+}
+
+.map-retry-button:hover {
+  border-color: var(--color-primary, #234c5a);
 }
 
 /* ── Legend ── */

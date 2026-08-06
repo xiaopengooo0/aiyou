@@ -8,16 +8,24 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
+import logging
+import time
 import uuid
 from collections.abc import Awaitable
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from anthropic import Anthropic, AsyncAnthropic
-from dotenv import load_dotenv
 
-load_dotenv(override=True)
+from app.config import settings
+from agent.runtime import (
+    AgentRunContext,
+    AgentRunLimitExceeded,
+    AgentRunTimedOut,
+    ToolExecutionResult,
+)
+
+logger = logging.getLogger(__name__)
 
 
 def normalize_messages(messages: list[dict]) -> list[dict]:
@@ -89,6 +97,11 @@ class ToolDef:
     description: str
     input_schema: dict[str, Any]
     handler: Callable[..., str] = field(default=lambda: "(not implemented)")
+    async_handler: Callable[..., Awaitable[str]] | None = None
+    version: str = "1"
+    risk_level: str = "READ_ONLY"
+    idempotent: bool = True
+    timeout_seconds: float | None = None
 
 
 class BaseAgent:
@@ -105,11 +118,14 @@ class BaseAgent:
     max_tokens: int = 8000
 
     def __init__(self) -> None:
-        if os.getenv("ANTHROPIC_BASE_URL"):
-            os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
-        self.client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
-        self.async_client = AsyncAnthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
-        self.model = os.environ["MODEL_ID"]
+        client_options = {
+            "api_key": settings.ANTHROPIC_API_KEY or None,
+            "base_url": settings.ANTHROPIC_BASE_URL,
+            "timeout": settings.AGENT_MODEL_TIMEOUT_SECONDS,
+        }
+        self.client = Anthropic(**client_options)
+        self.async_client = AsyncAnthropic(**client_options)
+        self.model = settings.MODEL_ID
 
     @staticmethod
     def _serialize_assistant_content(content_blocks: list[Any]) -> list[dict[str, Any]]:
@@ -150,9 +166,90 @@ class BaseAgent:
     def _handlers(self) -> dict[str, Callable]:
         return {t.name: t.handler for t in self.tool_defs}
 
+    @property
+    def _async_handlers(self) -> dict[str, Callable[..., Awaitable[str]]]:
+        return {
+            tool.name: tool.async_handler
+            for tool in self.tool_defs
+            if tool.async_handler is not None
+        }
+
+    async def _execute_tool_result(
+        self,
+        name: str,
+        tool_input: dict[str, Any],
+    ) -> ToolExecutionResult:
+        """Execute a tool with a cancellable timeout.
+
+        Async handlers stay on the Server event loop so SQLAlchemy async
+        sessions never cross event-loop boundaries. Legacy synchronous
+        handlers run in a worker thread only when no async handler exists.
+        """
+        async_handler = self._async_handlers.get(name)
+        sync_handler = self._handlers.get(name)
+        if async_handler is None and sync_handler is None:
+            return ToolExecutionResult(
+                ok=False,
+                code="unknown_tool",
+                content=f"未知工具：{name}",
+            )
+
+        tool = next((item for item in self.tool_defs if item.name == name), None)
+        timeout_seconds = (
+            tool.timeout_seconds
+            if tool is not None and tool.timeout_seconds is not None
+            else settings.AGENT_TOOL_TIMEOUT_SECONDS
+        )
+        started_at = time.perf_counter()
+
+        try:
+            if async_handler is not None:
+                content = await asyncio.wait_for(
+                    async_handler(**tool_input),
+                    timeout=timeout_seconds,
+                )
+            else:
+                content = await asyncio.wait_for(
+                    asyncio.to_thread(sync_handler, **tool_input),
+                    timeout=timeout_seconds,
+                )
+            return ToolExecutionResult(
+                ok=True,
+                code="ok",
+                content=str(content),
+                duration_ms=int((time.perf_counter() - started_at) * 1000),
+            )
+        except TimeoutError:
+            logger.warning(
+                "Agent tool timed out | name=%s timeout_seconds=%s",
+                name,
+                timeout_seconds,
+            )
+            return ToolExecutionResult(
+                ok=False,
+                code="tool_timeout",
+                content=f"工具 {name} 执行超时，请稍后重试或缩小查询范围。",
+                retryable=True,
+                duration_ms=int((time.perf_counter() - started_at) * 1000),
+            )
+        except Exception as exc:
+            logger.exception("Agent tool failed | name=%s", name)
+            return ToolExecutionResult(
+                ok=False,
+                code="tool_execution_failed",
+                content=f"工具 {name} 执行失败，请稍后重试。",
+                retryable=True,
+                duration_ms=int((time.perf_counter() - started_at) * 1000),
+            )
+
+    async def _execute_tool(self, name: str, tool_input: dict[str, Any]) -> str:
+        """兼容旧调用方，仅返回给模型消费的文本内容。"""
+        result = await self._execute_tool_result(name, tool_input)
+        return result.content
+
     def run(self, messages: list[dict]) -> list[dict]:
         """同步执行 Agent 循环，返回完整的消息列表。"""
-        while True:
+        for _step in range(settings.AGENT_MAX_STEPS):
             response = self.client.messages.create(
                 model=self.model,
                 system=self.system_prompt,
@@ -180,18 +277,43 @@ class BaseAgent:
                         "content": output,
                     })
             messages.append({"role": "user", "content": results})
+        raise AgentRunLimitExceeded()
 
     async def run_stream(
         self,
         messages: list[dict],
         emit: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        run_context: AgentRunContext | None = None,
     ) -> list[dict]:
         """异步流式执行 Agent 循环。
 
         直接向 emit 回调发送 text_delta/tool_call/tool_result 事件，
         同时返回完整消息列表供持久化与后处理使用。
         """
+        context = run_context or AgentRunContext(
+            max_steps=settings.AGENT_MAX_STEPS,
+            timeout_seconds=settings.AGENT_RUN_TIMEOUT_SECONDS,
+        )
+        try:
+            return await asyncio.wait_for(
+                self._run_stream_loop(messages, emit, context),
+                timeout=context.remaining_seconds,
+            )
+        except TimeoutError as exc:
+            raise AgentRunTimedOut() from exc
+
+    async def _run_stream_loop(
+        self,
+        messages: list[dict],
+        emit: Callable[[dict[str, Any]], Awaitable[None]] | None,
+        run_context: AgentRunContext,
+    ) -> list[dict]:
         while True:
+            step = run_context.begin_step()
+            await self._emit(
+                emit,
+                run_context.event("step_started", step=step),
+            )
             async with self.async_client.messages.stream(
                 model=self.model,
                 system=self.system_prompt,
@@ -201,10 +323,14 @@ class BaseAgent:
             ) as stream:
                 async for event in stream:
                     if event.type == "text":
-                        await self._emit(emit, {
-                            "type": "text_delta",
-                            "content": event.text,
-                        })
+                        await self._emit(
+                            emit,
+                            run_context.event(
+                                "text_delta",
+                                content=event.text,
+                                step=step,
+                            ),
+                        )
 
                 final_message = await stream.get_final_message()
 
@@ -212,30 +338,45 @@ class BaseAgent:
             messages.append({"role": "assistant", "content": assistant_content})
 
             if final_message.stop_reason != "tool_use":
+                await self._emit(
+                    emit,
+                    run_context.event("step_completed", step=step, status="completed"),
+                )
                 return messages
 
             results: list[dict[str, Any]] = []
             for block in final_message.content:
                 if block.type == "tool_use":
-                    await self._emit(emit, {
-                        "type": "tool_call",
-                        "name": block.name,
-                        "input": block.input,
-                        "call_id": block.id,
-                    })
-
-                    handler = self._handlers.get(block.name)
-                    output = (
-                        await asyncio.to_thread(handler, **block.input)
-                        if handler
-                        else f"Unknown tool: {block.name}"
+                    tool_definition = next(
+                        (tool for tool in self.tool_defs if tool.name == block.name),
+                        None,
+                    )
+                    await self._emit(
+                        emit,
+                        run_context.event(
+                            "tool_call",
+                            name=block.name,
+                            input=block.input,
+                            call_id=block.id,
+                            step=step,
+                            tool_version=tool_definition.version if tool_definition else "1",
+                            risk_level=tool_definition.risk_level if tool_definition else "READ_ONLY",
+                        ),
                     )
 
-                    await self._emit(emit, {
-                        "type": "tool_result",
-                        "call_id": block.id,
-                        "content": output,
-                    })
+                    tool_result = await self._execute_tool_result(block.name, block.input)
+                    output = tool_result.content
+
+                    await self._emit(
+                        emit,
+                        run_context.event(
+                            "tool_result",
+                            call_id=block.id,
+                            name=block.name,
+                            step=step,
+                            **tool_result.event_payload(),
+                        ),
+                    )
 
                     results.append({
                         "type": "tool_result",
@@ -244,3 +385,7 @@ class BaseAgent:
                     })
 
             messages.append({"role": "user", "content": results})
+            await self._emit(
+                emit,
+                run_context.event("step_completed", step=step, status="completed"),
+            )

@@ -6,16 +6,35 @@ export interface WsMessage {
 }
 
 export interface WsEvent {
-  type: 'text_delta' | 'tool_call' | 'tool_result' | 'trip_card' | 'done' | 'error'
+  type: 'run_started' | 'step_started' | 'step_completed' | 'text_delta' | 'tool_call' | 'tool_result' | 'trip_card' | 'done' | 'error'
+  version?: string
+  run_id?: string
+  seq?: number
+  timestamp?: string
   content?: string
   name?: string
   input?: Record<string, unknown>
   call_id?: string
   trip_data?: TripItinerary
+  code?: string
+  ok?: boolean
+  retryable?: boolean
+  duration_ms?: number
+  step?: number
 }
 
 /** 行程卡片数据结构（对应后端 create_trip 工具参数） */
 export interface TripItinerary {
+  _trip_id?: string
+  trip_id?: string
+  _draft_id?: string
+  _draft_status?: 'pending' | 'confirmed' | 'rejected'
+  _validation?: {
+    valid: boolean
+    errors: string[]
+    warnings: string[]
+    validator_version: string
+  }
   trip_name?: string
   origin?: string
   destination?: string
@@ -69,5 +88,11 @@ export function buildWsUrl(sessionId: string): string {
 export function createChatWs(sessionId: string): WebSocket {
   const url = buildWsUrl(sessionId)
   console.log('[WS] connecting to:', url)
-  return new WebSocket(url)
+  const token = localStorage.getItem('access_token')
+  if (!token) {
+    return new WebSocket(url, ['aiyou.v1'])
+  }
+  // 浏览器 WebSocket 不能设置 Authorization header。使用子协议传递
+  // Access Token，避免把凭据写入 URL、代理访问日志和浏览器历史。
+  return new WebSocket(url, ['aiyou.v1', `aiyou.jwt.${token}`])
 }

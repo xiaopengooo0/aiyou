@@ -1,4 +1,38 @@
 import http from './http'
+import type { CollectionTaskEvent } from '@/types'
+
+export async function streamCollectionTaskEvents(
+  taskId: string,
+  onEvent: (event: CollectionTaskEvent) => void,
+  options: { afterId?: number; signal?: AbortSignal } = {},
+): Promise<void> {
+  const token = localStorage.getItem('access_token')
+  const response = await fetch(
+    `/api/v1/collection/tasks/${taskId}/events/stream?after_id=${options.afterId || 0}`,
+    {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      signal: options.signal,
+    },
+  )
+  if (!response.ok || !response.body) {
+    throw new Error(`任务事件连接失败（${response.status}）`)
+  }
+
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    const frames = buffer.split('\n\n')
+    buffer = frames.pop() || ''
+    for (const frame of frames) {
+      const dataLine = frame.split('\n').find(line => line.startsWith('data: '))
+      if (dataLine) onEvent(JSON.parse(dataLine.slice(6)) as CollectionTaskEvent)
+    }
+  }
+}
 
 export const authApi = {
   sendSms: (phone: string) => http.post('/auth/sms/send', { phone }),
@@ -48,6 +82,8 @@ export const chatApi = {
     http.patch(`/chat/sessions/${sessionId}?title=${encodeURIComponent(title)}`),
   getMessages: (sessionId: string) =>
     http.get(`/chat/sessions/${sessionId}/messages`),
+  confirmTripDraft: (draftId: string) =>
+    http.post(`/chat/drafts/${draftId}/confirm`),
 }
 
 export const poiApi = {
@@ -72,10 +108,17 @@ export const routeApi = {
 }
 
 export const contentApi = {
-  getSources: (params?: { source_type?: string }) => http.get('/content/sources', { params }),
+  getSources: (params?: { source_type?: string; status?: string; query?: string; include_inactive?: boolean; limit?: number; offset?: number }) =>
+    http.get('/content/sources', { params }),
+  updateSource: (sourceId: string, data: { status?: 'active' | 'archived' | 'broken'; freshness?: 'fresh' | 'stale' | 'outdated'; title?: string }) =>
+    http.put(`/content/sources/${sourceId}`, data),
   getArticles: (sourceId?: string) => http.get('/content/articles', { params: sourceId ? { content_source_id: sourceId } : {} }),
   getVideos: (sourceId?: string) => http.get('/content/videos', { params: sourceId ? { content_source_id: sourceId } : {} }),
-  /** 搜索发现 — SearXNG 搜索 + LLM 提取 + 自动入库 */
+  getFacts: (params?: { content_source_id?: string; review_status?: string; limit?: number }) =>
+    http.get('/content/facts', { params }),
+  reviewFact: (factId: string, status: 'accepted' | 'rejected' | 'corrected' | 'expired', note?: string) =>
+    http.patch(`/content/facts/${factId}/review`, { status, note }),
+  /** 创建异步搜索发现任务，服务端立即返回任务记录 */
   discover: (params: { query: string; platforms?: string[]; time_range?: string; max_results?: number; extract_facts?: boolean }) => {
     const qp = new URLSearchParams()
     qp.set('query', params.query)
@@ -83,10 +126,20 @@ export const contentApi = {
     if (params.time_range) qp.set('time_range', params.time_range)
     if (params.max_results !== undefined) qp.set('max_results', String(params.max_results))
     if (params.extract_facts !== undefined) qp.set('extract_facts', String(params.extract_facts))
-    return http.post(`/collection/discover?${qp.toString()}`, null, { timeout: 120000 })
+    return http.post(`/collection/discover?${qp.toString()}`, null)
   },
   /** 采集任务列表 */
   listCollectionTasks: (params?: { status?: string }) => http.get('/collection/tasks', { params }),
   /** 获取单个采集任务 */
   getCollectionTask: (taskId: string) => http.get(`/collection/tasks/${taskId}`),
+  /** 获取 URL 级任务项 */
+  getCollectionTaskItems: (taskId: string) => http.get(`/collection/tasks/${taskId}/items`),
+  /** 按持久化游标读取任务事件 */
+  getCollectionTaskEvents: (taskId: string, afterId = 0) =>
+    http.get(`/collection/tasks/${taskId}/events`, { params: { after_id: afterId } }),
+  /** 请求取消任务 */
+  cancelCollectionTask: (taskId: string) => http.post(`/collection/tasks/${taskId}/cancel`),
+  /** 重试失败项或整个任务 */
+  retryCollectionTask: (taskId: string, mode: 'failed_items' | 'all' = 'failed_items') =>
+    http.post(`/collection/tasks/${taskId}/retry`, { mode }),
 }

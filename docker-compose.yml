@@ -1,46 +1,22 @@
-﻿version: '3.8'
-
 services:
-  # ── Python API 服务 ──
-#  api:
-#    build:
-#      context: ./server
-#      dockerfile: Dockerfile
-#    container_name: aiyou-api
-#    restart: unless-stopped
-#    ports:
-#      - "8000:8000"
-#    env_file:
-#      - ./server/.env
-#    depends_on:
-#      postgres:
-#        condition: service_healthy
-#      redis:
-#        condition: service_healthy
-#    volumes:
-#      - ./server:/app
-#    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
-
-  # ── PostgreSQL ──
   postgres:
     image: postgres:15-alpine
     container_name: aiyou-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_DB: aiyou
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: ${POSTGRES_DB:-aiyou}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
     ports:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-aiyou}"]
       interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
 
-  # ── Redis ──
   redis:
     image: redis:7-alpine
     container_name: aiyou-redis
@@ -53,35 +29,28 @@ services:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
 
-  # ── Nginx 反向代理 ──
-#  nginx:
-#    image: nginx:alpine
-#    container_name: aiyou-nginx
-#    restart: unless-stopped
-#    ports:
-#      - "80:80"
-#    volumes:
-#      - ./deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
-#    depends_on:
-#      - api
-
-  # ── SearXNG 搜索引擎 ──
   searxng:
     image: searxng/searxng:latest
     container_name: aiyou-searxng
-    restart: always
+    restart: unless-stopped
     ports:
       - "8081:8080"
     volumes:
       - ./deploy/searxng:/etc/searxng:Z
     environment:
-      - SEARXNG_BASE_URL=http://localhost:8081/
+      SEARXNG_BASE_URL: http://localhost:8081/
     command: >
       sh -c "sed -i 's|https://www.bing.com|https://cn.bing.com|g' /usr/local/searxng/searx/engines/bing.py
       && rm -f /usr/local/searxng/searx/engines/__pycache__/bing.cpython-*.pyc
       && exec /usr/local/searxng/dockerfiles/uwsgi/uwsgi.sh"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8080/', timeout=3)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
 
 volumes:
   postgres_data:

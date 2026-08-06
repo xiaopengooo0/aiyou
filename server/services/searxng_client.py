@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import quote, urlencode
 
 import httpx
 
@@ -66,7 +67,9 @@ class SearXNGResponse:
     suggestions: list[str] = field(default_factory=list)
     answers: list[str] = field(default_factory=list)
     number_of_results: int = 0
-    unresponsive_engines: list[str] = field(default_factory=list)
+    # SearXNG serializes these as [engine, reason] pairs. Some versions may
+    # still return a plain engine string, so callers must accept both shapes.
+    unresponsive_engines: list[Any] = field(default_factory=list)
 
 
 def infer_source_type(url: str) -> str:
@@ -114,6 +117,7 @@ class SearXNGAsyncClient:
                 base_url=self.base_url,
                 timeout=self._timeout,
                 follow_redirects=True,
+                trust_env=False,
             )
         return self._client
 
@@ -121,7 +125,7 @@ class SearXNGAsyncClient:
         self,
         query: str,
         *,
-        engines: str | None = "bing,baidu",
+        engines: str | None = "bing,sogou,360search",
         language: str | None = None,
         pageno: int = 1,
         time_range: str | None = None,
@@ -157,7 +161,11 @@ class SearXNGAsyncClient:
             params["categories"] = categories
 
         client = self._ensure_client()
-        resp = await client.get("/search", params=params)
+        # SearXNG engine names may contain spaces (for example
+        # ``bing videos``). httpx's default form-style ``+`` encoding makes
+        # those names fail to match; percent-encode spaces explicitly.
+        query_string = urlencode(params, doseq=True, quote_via=quote)
+        resp = await client.get(f"/search?{query_string}")
         resp.raise_for_status()
         data = resp.json()
 
@@ -202,6 +210,28 @@ class SearXNGAsyncClient:
             SearXNGResponse。
         """
         site_filter = PLATFORM_SITE_FILTERS.get(platform, "")
+
+        if platform == "bilibili":
+            # General web engines currently return no results for Bing's
+            # ``site:bilibili.com`` query, while video engines return rich B站
+            # results. Search by travel intent first, then enforce the domain
+            # boundary locally.
+            response = await self.search(
+                query=f"{topic} 旅游",
+                engines="bing videos",
+                categories="videos",
+                time_range=time_range,
+            )
+            response.results = [
+                item for item in response.results if "bilibili.com" in item.url
+            ]
+            response.number_of_results = len(response.results)
+            if response.results:
+                # Failures from unrelated default video engines must not mark
+                # a successful B站 fallback as degraded.
+                response.unresponsive_engines = []
+            return response
+
         query = f"{site_filter} {topic}" if site_filter else topic
         return await self.search(query=query, time_range=time_range)
 

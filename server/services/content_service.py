@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -21,7 +21,7 @@ from models.db import (
     TravelArticle,
     TravelVideo,
 )
-from models.enums import ContentSourceStatus
+from models.enums import ContentSourceStatus, ContentSourceType
 from models.schemas import (
     ContentSourceOut,
     POIContentLinkOut,
@@ -41,12 +41,28 @@ logger = logging.getLogger(__name__)
 # ContentSource
 # ────────────────────────────────────────────
 
-async def list_content_sources(db: AsyncSession) -> list[ContentSourceOut]:
-    """获取所有活跃的内容来源。"""
+async def list_content_sources(
+    db: AsyncSession,
+    source_type: ContentSourceType | None = None,
+    source_status: ContentSourceStatus | None = None,
+    query: str | None = None,
+    include_inactive: bool = False,
+    limit: int = 200,
+    offset: int = 0,
+) -> list[ContentSourceOut]:
+    """按管理端筛选条件获取内容来源；默认保持原有的仅活跃语义。"""
+    stmt = select(ContentSource)
+    if source_status is not None:
+        stmt = stmt.where(ContentSource.status == source_status)
+    elif not include_inactive:
+        stmt = stmt.where(ContentSource.status == ContentSourceStatus.ACTIVE)
+    if source_type is not None:
+        stmt = stmt.where(ContentSource.source_type == source_type)
+    if query and query.strip():
+        pattern = f"%{query.strip()}%"
+        stmt = stmt.where(or_(ContentSource.title.ilike(pattern), ContentSource.url.ilike(pattern)))
     result = await db.execute(
-        select(ContentSource)
-        .where(ContentSource.status == ContentSourceStatus.ACTIVE)
-        .order_by(ContentSource.created_at.desc())
+        stmt.order_by(ContentSource.created_at.desc()).offset(offset).limit(limit)
     )
     return [ContentSourceOut.model_validate(s) for s in result.scalars().all()]
 

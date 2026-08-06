@@ -9,6 +9,7 @@ from alembic import context
 from sqlalchemy import pool
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
+from app.config import settings
 from db.session import Base
 
 # 导入所有模型以确保 metadata 注册
@@ -16,6 +17,8 @@ from models import (  # noqa: F401
     ChatMessage,
     ChatSession,
     CollectionTask,
+    CollectionTaskEvent,
+    CollectionTaskItem,
     ContentSource,
     POIContentLink,
     POIEvidence,
@@ -37,6 +40,7 @@ from models import (  # noqa: F401
 )
 
 config = context.config
+config.set_main_option("sqlalchemy.url", settings.DATABASE_URL)
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)

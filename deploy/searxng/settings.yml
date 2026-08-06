@@ -31,6 +31,21 @@ engines:
   - name: baidu
     engine: baidu
     shortcut: bd
+    # Baidu currently triggers a long CAPTCHA suspension on nearly every
+    # automated query, which turns otherwise valid partial results into noisy
+    # degraded states. Keep it available for manual re-enabling only.
+    disabled: true
+    timeout: 15
+
+  - name: sogou
+    engine: sogou
+    shortcut: sogou
+    disabled: false
+    timeout: 15
+
+  - name: 360search
+    engine: 360search
+    shortcut: 360so
     disabled: false
     timeout: 15
 

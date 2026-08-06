@@ -13,6 +13,7 @@ from agent.base import BaseAgent, ToolDef
 from agent.planner import PlannerAgent
 from agent.qa import QAAgent
 from agent.roadbook import RoadbookAgent
+from agent.runtime import AgentRunContext
 from models.enums import AgentType
 from tools.registry import PLANNER_TOOLS, QA_TOOLS, ROADBOOK_TOOLS
 
@@ -65,6 +66,9 @@ class Orchestrator:
                 self._agents[agent_type] = QAAgent(tool_defs=tools)
         return self._agents[agent_type]
 
+    def tool_versions(self, agent_type: AgentType) -> dict[str, str]:
+        return {tool.name: tool.version for tool in _tools_for_type(agent_type)}
+
     def chat(
         self,
         message: str,
@@ -97,6 +101,7 @@ class Orchestrator:
         history: list[dict[str, Any]] | None = None,
         agent_type: AgentType | None = None,
         emit: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        run_context: AgentRunContext | None = None,
     ) -> tuple[list[dict[str, Any]], AgentType]:
         """流式执行一次对话。"""
         if agent_type is None:
@@ -106,5 +111,9 @@ class Orchestrator:
         messages = list(history) if history else []
         messages.append({"role": "user", "content": message})
 
-        result = await agent.run_stream(messages, emit=emit)
+        result = await agent.run_stream(
+            messages,
+            emit=emit,
+            run_context=run_context,
+        )
         return result, agent_type

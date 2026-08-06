@@ -12,11 +12,21 @@ from __future__ import annotations
 
 import logging
 import sys
+from pathlib import Path
+
+# PyCharm 的“脚本路径”运行方式只会把 server/app 放入 sys.path，
+# 无法解析项目内的 app.* / api.* 顶层包。直接调试本文件时补入
+# server 根目录；通过 uvicorn 或模块方式启动时不会修改导入路径。
+if __package__ in {None, ""}:
+    _server_root = str(Path(__file__).resolve().parents[1])
+    if _server_root not in sys.path:
+        sys.path.insert(0, _server_root)
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
+from app.lifespan import lifespan
 
 # ── 日志配置 ──
 logging.basicConfig(
@@ -36,6 +46,7 @@ app = FastAPI(
     version=settings.APP_VERSION,
     docs_url="/docs" if settings.DEBUG else None,
     redoc_url="/redoc" if settings.DEBUG else None,
+    lifespan=lifespan,
 )
 
 # ── CORS ──
@@ -48,16 +59,12 @@ app.add_middleware(
 )
 
 
-# ── Health Check ──
-@app.get("/health")
-async def health() -> dict[str, str]:
-    return {"status": "ok"}
-
-
 # ── 路由挂载 ──
+from api import health
 from api.v1 import auth, chat, collection, content, crawler, evidence, poi, roadbook, route, trip, user
 from fastapi import WebSocket
 
+app.include_router(health.router)
 app.include_router(auth.router,     prefix="/api/v1/auth",     tags=["认证"])
 app.include_router(user.router,     prefix="/api/v1/users",    tags=["用户"])
 app.include_router(trip.router,     prefix="/api/v1/trips",    tags=["行程"])
@@ -87,13 +94,13 @@ if __name__ == "__main__":
     logger.info("Debug mode: %s  |  API docs: http://localhost:8000/docs", settings.DEBUG)
     logger.info("Model: %s  |  Base URL: %s", settings.MODEL_ID, settings.ANTHROPIC_BASE_URL or "(default)")
 
-    # 调试模式下禁用reload以确保断点正常工作
-    use_reload = settings.DEBUG and not sys.gettrace()
-    
+    # 直接执行本文件主要用于 IDE 调试：始终运行当前 app 对象并禁用
+    # reloader，避免 PyCharm 调试父进程只绑定端口却未启动监听子进程。
+    # 需要热更新时使用 CLI：uvicorn --app-dir server app.main:app --reload。
     uvicorn.run(
-        "app.main:app",
+        app,
         host="0.0.0.0",
         port=8000,
-        reload=use_reload,
+        reload=False,
         log_level="debug" if settings.DEBUG else "info",
     )

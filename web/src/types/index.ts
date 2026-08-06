@@ -82,12 +82,40 @@ export interface SegmentRouteEntry {
 
 /** 行程卡片（来自 WS trip_card 事件） */
 export interface TripCard {
+  /** 历史数据兼容：旧链路持久化后的行程 ID */
+  _trip_id?: string
+  trip_id?: string
+  /** 新链路：用户确认前只保存 TripDraft */
+  _draft_id?: string
+  _draft_status?: 'pending' | 'confirmed' | 'rejected'
+  _validation?: {
+    valid: boolean
+    errors: string[]
+    warnings: string[]
+    validator_version: string
+  }
   trip_name?: string
   origin?: string
   destination?: string
   total_days?: number
   vehicle_type?: string
   daily_route_limit?: number
+  planning_basis?: {
+    evidence_queries?: string[]
+    evidence_sources?: {
+      title: string
+      url: string
+      source_type?: string
+      used_for: string
+    }[]
+    candidate_pois?: {
+      name: string
+      region?: string
+      selected: boolean
+      reason: string
+    }[]
+    limitations?: string[]
+  }
   itinerary?: {
     day: number
     title?: string
@@ -108,6 +136,8 @@ export interface TripCard {
 
 /** 工具调用状态 */
 export interface ToolCallInfo {
+  /** 与 WebSocket tool_result 精确关联 */
+  call_id?: string
   name: string
   input?: Record<string, unknown>
   status: 'running' | 'done' | 'error'
@@ -118,6 +148,8 @@ export interface ToolCallInfo {
   summary?: string
   /** 是否折叠（仅前端态） */
   collapsed?: boolean
+  started_at?: string
+  completed_at?: string
 }
 
 export interface EvidenceItem {
@@ -237,24 +269,73 @@ export interface DiscoverRequest {
   extract_facts?: boolean
 }
 
-/** 搜索发现响应 */
-export interface DiscoverResponse {
-  task_id: string
-  sources_created: number
-  facts_extracted: number
-  errors: number
-}
-
 /** 采集任务 */
 export interface CollectionTask {
   id: string
+  owner_id: string | null
   name: string
   task_type: string
-  status: 'pending' | 'running' | 'completed' | 'failed'
-  config: Record<string, unknown>
+  status: 'pending' | 'running' | 'completed' | 'partial_success' | 'failed' | 'cancelled'
+  stage: string
+  progress: number
+  config: Record<string, unknown> | null
   target_platform: string | null
+  parent_task_id: string | null
+  retry_mode: string | null
+  total_count: number
+  success_count: number
+  failed_count: number
+  skipped_count: number
+  degraded_count: number
   error_message: string | null
   result_summary: string | null
-  created_at: string
-  updated_at: string
+  started_at: string | null
+  completed_at: string | null
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface CollectionTaskItem {
+  id: string
+  task_id: string
+  source_url: string
+  normalized_url: string
+  platform: string | null
+  stage: string
+  status: string
+  attempt_count: number
+  last_error: string | null
+  content_source_id: string | null
+  result_metadata: Record<string, unknown> | null
+  started_at: string | null
+  completed_at: string | null
+}
+
+export interface CollectionTaskEvent {
+  id: number
+  task_id: string
+  event_type: string
+  stage: string | null
+  payload: Record<string, unknown> | null
+  created_at: string | null
+}
+
+export interface ContentFact {
+  id: string
+  content_source_id: string
+  content_version_id: string
+  subject_type: string
+  subject_name: string
+  predicate: string
+  value: Record<string, unknown>
+  confidence: string
+  observed_at: string
+  valid_until: string | null
+  extractor: string
+  prompt_version: string
+  review_status: 'pending' | 'accepted' | 'rejected' | 'corrected' | 'expired'
+  reviewed_by: string | null
+  reviewed_at: string | null
+  review_note: string | null
+  created_at: string | null
 }

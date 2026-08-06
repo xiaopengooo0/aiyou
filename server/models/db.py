@@ -7,7 +7,9 @@ from datetime import datetime, date
 from decimal import Decimal
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
+    CheckConstraint,
     Date,
     DateTime,
     Enum,
@@ -16,6 +18,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    UniqueConstraint,
     func,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -289,6 +292,110 @@ class ChatMessage(Base):
     session: Mapped[ChatSession] = relationship(back_populates="messages")
 
 
+class AgentRun(Base):
+    """一次可回放的 Agent Harness 执行。"""
+
+    __tablename__ = "agent_runs"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("chat_sessions.id", ondelete="CASCADE"), index=True,
+    )
+    agent_type: Mapped[str] = mapped_column(String(30))
+    status: Mapped[str] = mapped_column(String(30), default="running", index=True)
+    model_id: Mapped[str] = mapped_column(String(100))
+    max_steps: Mapped[int] = mapped_column(Integer)
+    timeout_seconds: Mapped[float] = mapped_column(Numeric(8, 2))
+    step_count: Mapped[int] = mapped_column(Integer, default=0)
+    error_code: Mapped[str | None] = mapped_column(String(100))
+    prompt_version: Mapped[str] = mapped_column(String(50), default="1")
+    tool_versions: Mapped[dict | None] = mapped_column(JSONB)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(),
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class AgentStep(Base):
+    """Agent Run 中的一次模型决策步骤。"""
+
+    __tablename__ = "agent_steps"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("agent_runs.id", ondelete="CASCADE"), index=True,
+    )
+    step_index: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(30), default="running")
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(),
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        UniqueConstraint("run_id", "step_index", name="uq_agent_steps_run_step"),
+    )
+
+
+class AgentToolCall(Base):
+    """结构化工具调用记录，不保存凭据。"""
+
+    __tablename__ = "agent_tool_calls"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("agent_runs.id", ondelete="CASCADE"), index=True,
+    )
+    step_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("agent_steps.id", ondelete="SET NULL"),
+    )
+    call_id: Mapped[str] = mapped_column(String(200))
+    tool_name: Mapped[str] = mapped_column(String(100), index=True)
+    tool_version: Mapped[str] = mapped_column(String(50), default="1")
+    risk_level: Mapped[str] = mapped_column(String(50), default="READ_ONLY")
+    status: Mapped[str] = mapped_column(String(30), default="running")
+    input_data: Mapped[dict | None] = mapped_column(JSONB)
+    output_text: Mapped[str | None] = mapped_column(Text)
+    result_code: Mapped[str | None] = mapped_column(String(100))
+    retryable: Mapped[bool] = mapped_column(Boolean, default=False)
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(),
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        UniqueConstraint("run_id", "call_id", name="uq_agent_tool_calls_run_call"),
+    )
+
+
+class TripDraft(Base):
+    """Agent 生成、用户确认前不可进入正式行程的数据。"""
+
+    __tablename__ = "trip_drafts"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("chat_sessions.id", ondelete="CASCADE"), index=True,
+    )
+    status: Mapped[str] = mapped_column(String(30), default="pending", index=True)
+    trip_input: Mapped[dict] = mapped_column(JSONB)
+    plan_data: Mapped[dict] = mapped_column(JSONB)
+    validation: Mapped[dict] = mapped_column(JSONB)
+    confirmed_trip_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("trips.id", ondelete="SET NULL"),
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(),
+    )
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 # ────────────────────────────────────────────
 # 推荐路线（精选内容）
 # ────────────────────────────────────────────
@@ -486,6 +593,82 @@ class TravelVideo(Base):
     content_source: Mapped[ContentSource] = relationship(back_populates="video")
 
 
+class ContentVersion(Base):
+    """来源内容的不可变快照，用哈希避免重复版本。"""
+
+    __tablename__ = "content_versions"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    content_source_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("content_sources.id", ondelete="CASCADE"), index=True,
+    )
+    version_no: Mapped[int] = mapped_column(Integer)
+    content_hash: Mapped[str] = mapped_column(String(64))
+    raw_content: Mapped[str | None] = mapped_column(Text)
+    cleaned_content: Mapped[str | None] = mapped_column(Text)
+    capture_method: Mapped[str] = mapped_column(String(50), default="search_summary")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(),
+    )
+
+    __table_args__ = (
+        UniqueConstraint("content_source_id", "content_hash", name="uq_content_versions_source_hash"),
+        UniqueConstraint("content_source_id", "version_no", name="uq_content_versions_source_version"),
+    )
+
+
+class ContentFact(Base):
+    """从内容版本提取、可独立审核和过期的原子事实。"""
+
+    __tablename__ = "content_facts"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    content_source_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("content_sources.id", ondelete="CASCADE"), index=True,
+    )
+    content_version_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("content_versions.id", ondelete="CASCADE"), index=True,
+    )
+    subject_type: Mapped[str] = mapped_column(String(50))
+    subject_name: Mapped[str] = mapped_column(String(200))
+    predicate: Mapped[str] = mapped_column(String(100), index=True)
+    value: Mapped[dict] = mapped_column(JSONB)
+    confidence: Mapped[Decimal] = mapped_column(Numeric(4, 3))
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    extractor: Mapped[str] = mapped_column(String(100))
+    prompt_version: Mapped[str] = mapped_column(String(50))
+    review_status: Mapped[str] = mapped_column(String(30), default="pending", index=True)
+    reviewed_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    review_note: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(),
+    )
+
+
+class FactEvidenceLink(Base):
+    """事实到原文片段或视频时间点的可追溯关联。"""
+
+    __tablename__ = "fact_evidence_links"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    fact_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("content_facts.id", ondelete="CASCADE"), index=True,
+    )
+    content_source_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("content_sources.id", ondelete="CASCADE"),
+    )
+    content_version_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("content_versions.id", ondelete="CASCADE"),
+    )
+    snippet: Mapped[str | None] = mapped_column(Text)
+    video_timestamp_seconds: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(),
+    )
+
+
 class POIContentLink(Base):
     """POI 与内容来源的关联。poi_name + 可选坐标作为 POI 占位，不依赖 FK。"""
     __tablename__ = "poi_content_links"
@@ -572,6 +755,9 @@ class CollectionTask(Base):
     __tablename__ = "collection_tasks"
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), index=True,
+    )
     name: Mapped[str] = mapped_column(String(200))
     task_type: Mapped[CollectionTaskType] = mapped_column(
         Enum(CollectionTaskType, values_callable=lambda x: [e.value for e in x]),
@@ -581,8 +767,25 @@ class CollectionTask(Base):
         Enum(CollectionTaskStatus, values_callable=lambda x: [e.value for e in x]),
         default=CollectionTaskStatus.PENDING,
     )
+    stage: Mapped[str] = mapped_column(String(50), default="planning")
+    progress: Mapped[int] = mapped_column(Integer, default=0)
     target_platform: Mapped[str | None] = mapped_column(String(50))
     config: Mapped[dict | None] = mapped_column(JSONB)
+    idempotency_key: Mapped[str | None] = mapped_column(String(200))
+    request_hash: Mapped[str | None] = mapped_column(String(64))
+    lease_owner: Mapped[str | None] = mapped_column(String(100))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    parent_task_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("collection_tasks.id", ondelete="SET NULL"),
+    )
+    retry_mode: Mapped[str | None] = mapped_column(String(30))
+    total_count: Mapped[int] = mapped_column(Integer, default=0)
+    success_count: Mapped[int] = mapped_column(Integer, default=0)
+    failed_count: Mapped[int] = mapped_column(Integer, default=0)
+    skipped_count: Mapped[int] = mapped_column(Integer, default=0)
+    degraded_count: Mapped[int] = mapped_column(Integer, default=0)
     result_summary: Mapped[str | None] = mapped_column(Text)
     error_message: Mapped[str | None] = mapped_column(Text)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -592,4 +795,60 @@ class CollectionTask(Base):
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(),
+    )
+
+    __table_args__ = (
+        CheckConstraint("progress >= 0 AND progress <= 100", name="ck_collection_tasks_progress"),
+        UniqueConstraint("owner_id", "idempotency_key", name="uq_collection_tasks_owner_idempotency"),
+    )
+
+
+class CollectionTaskItem(Base):
+    """采集任务中的单个 URL，保存可重试的细粒度执行状态。"""
+
+    __tablename__ = "collection_task_items"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    task_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("collection_tasks.id", ondelete="CASCADE"), index=True,
+    )
+    source_url: Mapped[str] = mapped_column(String(2000))
+    normalized_url: Mapped[str] = mapped_column(String(2000))
+    platform: Mapped[str | None] = mapped_column(String(50))
+    stage: Mapped[str] = mapped_column(String(50), default="planning")
+    status: Mapped[str] = mapped_column(String(30), default="pending")
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_error: Mapped[str | None] = mapped_column(Text)
+    content_source_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("content_sources.id", ondelete="SET NULL"),
+    )
+    result_metadata: Mapped[dict | None] = mapped_column(JSONB)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(),
+    )
+
+    __table_args__ = (
+        UniqueConstraint("task_id", "normalized_url", name="uq_collection_task_items_url"),
+    )
+
+
+class CollectionTaskEvent(Base):
+    """任务事件日志；自增 ID 同时作为 SSE 的持久化游标。"""
+
+    __tablename__ = "collection_task_events"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    task_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("collection_tasks.id", ondelete="CASCADE"), index=True,
+    )
+    event_type: Mapped[str] = mapped_column(String(50))
+    stage: Mapped[str | None] = mapped_column(String(50))
+    payload: Mapped[dict | None] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True,
     )

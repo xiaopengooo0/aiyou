@@ -14,7 +14,7 @@ from sqlalchemy.dialects import postgresql
 
 # revision identifiers, used by Alembic.
 revision = "20260520_0001"
-down_revision = None
+down_revision = "20260514_0000"
 branch_labels = None
 depends_on = None
 
@@ -33,7 +33,7 @@ _ENUM_TYPES = postgresql.ENUM(
     name="evidencetype", create_type=False,
 )
 _ENUM_CS_TYPE = postgresql.ENUM(
-    "official", "article", "video", "blog", "social", "mixed",
+    "official", "article", "video", "blog", "social", "mixed", "search_result",
     name="contentsourcetype", create_type=False,
 )
 _ENUM_CS_STATUS = postgresql.ENUM(
@@ -56,7 +56,7 @@ _ENUM_VIDEO_STATUS = postgresql.ENUM(
 
 def upgrade() -> None:
     _create_enum_if_not_exists("evidencetype", "'review', 'guide', 'official'")
-    _create_enum_if_not_exists("contentsourcetype", "'official', 'article', 'video', 'blog', 'social', 'mixed'")
+    _create_enum_if_not_exists("contentsourcetype", "'official', 'article', 'video', 'blog', 'social', 'mixed', 'search_result'")
     _create_enum_if_not_exists("contentsourcestatus", "'active', 'archived', 'broken'")
     _create_enum_if_not_exists("contentfreshness", "'fresh', 'stale', 'outdated'")
     _create_enum_if_not_exists("contentrelation", "'primary', 'supplementary', 'inspiration', 'warning'")
@@ -235,9 +235,9 @@ def downgrade() -> None:
     op.drop_table("route_evidence")
 
     bind = op.get_bind()
-    videoextractionstatus.drop(bind, checkfirst=True)
-    evidencetype.drop(bind, checkfirst=True)
-    contentrelation.drop(bind, checkfirst=True)
-    contentfreshness.drop(bind, checkfirst=True)
-    contentsourcestatus.drop(bind, checkfirst=True)
-    contentsourcetype.drop(bind, checkfirst=True)
+    _ENUM_VIDEO_STATUS.drop(bind, checkfirst=True)
+    _ENUM_TYPES.drop(bind, checkfirst=True)
+    _ENUM_RELATION.drop(bind, checkfirst=True)
+    _ENUM_FRESHNESS.drop(bind, checkfirst=True)
+    _ENUM_CS_STATUS.drop(bind, checkfirst=True)
+    _ENUM_CS_TYPE.drop(bind, checkfirst=True)

@@ -20,9 +20,14 @@ from fastapi import WebSocket, WebSocketDisconnect
 from sqlalchemy import select
 
 from db.session import AsyncSessionLocal
-from models.db import ChatMessage, ChatSession
+from models.db import ChatMessage, ChatSession, Trip
 from models.enums import AgentType, ChatRole
 from agent.orchestrator import Orchestrator
+from agent.runtime import AgentRunContext, AgentRunError
+from app.config import settings
+from context.manager import ContextManager
+from services.auth_service import verify_token
+from services.agent_run_service import AgentRunRecorder
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +48,10 @@ def _trip_input_to_plan(trip_input: dict) -> dict:
                 "destination_name": seg.get("destination", ""),
                 "distance_km": seg.get("distance"),
                 "duration_minutes": seg.get("duration"),
-                "notes": None,
+                "notes": (
+                    "沿途景观：" + "、".join(seg.get("scenic_spots") or [])
+                    if seg.get("scenic_spots") else None
+                ),
             })
         days.append({
             "day_index": item.get("day", 1),
@@ -58,6 +66,7 @@ def _trip_input_to_plan(trip_input: dict) -> dict:
         "title": trip_input.get("trip_name", "未命名行程"),
         "origin_name": trip_input.get("origin", ""),
         "destination_name": trip_input.get("destination", ""),
+        "planning_basis": trip_input.get("planning_basis") or {},
         "days": days,
     }
 
@@ -69,7 +78,7 @@ class ConnectionManager:
         self.active_connections: dict[str, WebSocket] = {}
 
     async def connect(self, session_id: str, ws: WebSocket) -> None:
-        await ws.accept()
+        await ws.accept(subprotocol="aiyou.v1")
         self.active_connections[session_id] = ws
 
     def disconnect(self, session_id: str) -> None:
@@ -82,6 +91,8 @@ class ConnectionManager:
                 await ws.send_json(data)
             except Exception:
                 logger.warning("Failed to send to session %s", session_id)
+                self.disconnect(session_id)
+                raise
 
 
 manager = ConnectionManager()
@@ -95,6 +106,45 @@ def _get_orchestrator() -> Orchestrator:
     if _orchestrator is None:
         _orchestrator = Orchestrator()
     return _orchestrator
+
+
+def _extract_websocket_token(ws: WebSocket) -> str | None:
+    """从 WebSocket 子协议读取 JWT，避免把凭据放入 URL 和代理日志。"""
+    raw_protocols = ws.headers.get("sec-websocket-protocol", "")
+    for protocol in (item.strip() for item in raw_protocols.split(",")):
+        if protocol.startswith("aiyou.jwt."):
+            return protocol.removeprefix("aiyou.jwt.")
+    return None
+
+
+async def _authenticate_websocket_session(
+    ws: WebSocket,
+    session_id: str,
+) -> tuple[uuid.UUID, uuid.UUID] | None:
+    """验证 Access Token 和会话归属；失败时在接受连接前关闭。"""
+    token = _extract_websocket_token(ws)
+    user_id = verify_token(token, token_type="access") if token else None
+    if user_id is None:
+        await ws.close(code=4401, reason="unauthorized")
+        return None
+
+    try:
+        sid = uuid.UUID(session_id)
+    except ValueError:
+        await ws.close(code=4404, reason="session_not_found")
+        return None
+
+    async with AsyncSessionLocal() as db:
+        result = await db.execute(
+            select(ChatSession.id).where(
+                ChatSession.id == sid,
+                ChatSession.user_id == user_id,
+            )
+        )
+        if result.scalar_one_or_none() is None:
+            await ws.close(code=4403, reason="forbidden")
+            return None
+    return sid, user_id
 
 
 def _extract_tool_calls(
@@ -125,6 +175,11 @@ def _extract_text(content: list[dict] | str) -> str:
 
 async def chat_websocket_handler(ws: WebSocket, session_id: str) -> None:
     """处理 WebSocket AI 对话。"""
+    authenticated = await _authenticate_websocket_session(ws, session_id)
+    if authenticated is None:
+        return
+    sid, authenticated_user_id = authenticated
+
     await manager.connect(session_id, ws)
     logger.info("WS connected: session=%s", session_id)
 
@@ -140,10 +195,12 @@ async def chat_websocket_handler(ws: WebSocket, session_id: str) -> None:
             logger.info("收到消息 session=%s: %s", session_id, user_content[:80])
 
             # ── 保存用户消息 & 加载历史 ──
-            sid = uuid.UUID(session_id)
             async with AsyncSessionLocal() as db:
                 result = await db.execute(
-                    select(ChatSession).where(ChatSession.id == sid)
+                    select(ChatSession).where(
+                        ChatSession.id == sid,
+                        ChatSession.user_id == authenticated_user_id,
+                    )
                 )
                 session = result.scalar_one_or_none()
                 if session is None:
@@ -169,15 +226,60 @@ async def chat_websocket_handler(ws: WebSocket, session_id: str) -> None:
                     for msg in result.scalars().all()
                 ]
                 agent_type = AgentType(session.agent_type)
+                session_user_id = session.user_id
+                session_title = session.title
+                trip_summary: str | None = None
+                if session.trip_id is not None:
+                    trip_result = await db.execute(
+                        select(Trip).where(
+                            Trip.id == session.trip_id,
+                            Trip.user_id == authenticated_user_id,
+                        )
+                    )
+                    trip = trip_result.scalar_one_or_none()
+                    if trip is not None:
+                        trip_summary = ContextManager.format_trip_summary({
+                            "title": trip.title,
+                            "origin_name": trip.origin_name,
+                            "destination_name": trip.destination_name,
+                            "start_date": trip.start_date,
+                            "end_date": trip.end_date,
+                            "total_distance_km": trip.total_distance_km,
+                        })
+
+            history = ContextManager.trim_history(history)
+            history = ContextManager.inject_trip_context(history, trip_summary)
 
             # ── 调用 Agent（真实流式输出）──
+            run_context = AgentRunContext(
+                max_steps=settings.AGENT_MAX_STEPS,
+                timeout_seconds=settings.AGENT_RUN_TIMEOUT_SECONDS,
+            )
+            orchestrator = _get_orchestrator()
+            run_recorder = AgentRunRecorder(
+                context=run_context,
+                user_id=session_user_id,
+                session_id=sid,
+                agent_type=agent_type.value,
+                tool_versions=orchestrator.tool_versions(agent_type),
+            )
+            await run_recorder.start()
+
+            async def emit_recorded(event: dict[str, Any]) -> None:
+                await run_recorder.safe_record_event(event)
+                await manager.send_json(session_id, event)
+
+            async def emit_event(event_type: str, **payload: Any) -> None:
+                await emit_recorded(run_context.event(event_type, **payload))
+
             try:
-                orchestrator = _get_orchestrator()
+                await emit_event("run_started", agent_type=agent_type.value)
                 messages_result = await orchestrator.chat_stream(
                     message=user_content,
                     history=history[:-1] if len(history) > 1 else [],
                     agent_type=agent_type,
-                    emit=lambda event: manager.send_json(session_id, event),
+                    emit=emit_recorded,
+                    run_context=run_context,
                 )
 
                 # orchestrator.chat() 返回 (messages_list, agent_type)
@@ -220,48 +322,43 @@ async def chat_websocket_handler(ws: WebSocket, session_id: str) -> None:
                 if not assistant_text and all_tool_data:
                     assistant_text = "已为您完成行程规划，详情见下方卡片。"
 
-                # ── 推送行程卡片 + 持久化到 DB（如有 create_trip 工具调用）──
+                # ── 创建 TripDraft；用户确认前绝不写入正式 trips 表 ──
                 for tc in all_tool_data:
                     if tc["name"] == "create_trip":
                         trip_input = tc["input"]
-
-                        # 推送卡片到前端
-                        await manager.send_json(session_id, {
-                            "type": "trip_card",
-                            "trip_data": trip_input,
-                        })
-
-                        # 持久化行程到 trips/trip_days/trip_segments 表
                         try:
-                            from services.trip_service import create_trip_from_plan
+                            from services.trip_draft_service import (
+                                create_trip_draft,
+                                get_planner_execution_evidence,
+                            )
 
                             plan_data = _trip_input_to_plan(trip_input)
                             async with AsyncSessionLocal() as db:
-                                trip = await create_trip_from_plan(
-                                    user_id=session.user_id,
+                                execution_evidence = await get_planner_execution_evidence(
+                                    uuid.UUID(run_context.run_id),
+                                    db,
+                                )
+                                draft = await create_trip_draft(
+                                    user_id=session_user_id,
+                                    session_id=sid,
+                                    trip_input=trip_input,
                                     plan_data=plan_data,
                                     db=db,
+                                    execution_evidence=execution_evidence,
                                 )
-                                logger.info("行程已持久化: id=%s title=%s",
-                                            trip.id, trip.title)
-
-                                # 将 trip_id 关联到会话
-                                session_obj = (await db.execute(
-                                    select(ChatSession).where(ChatSession.id == sid)
-                                )).scalar_one_or_none()
-                                if session_obj is not None:
-                                    session_obj.trip_id = trip.id
-                                await db.commit()
-
-                                # 通知前端 trip_id（可用于跳转详情页）
-                                await manager.send_json(session_id, {
-                                    "type": "trip_card",
-                                    "trip_data": {**trip_input, "_trip_id": str(trip.id)},
-                                })
-                        except Exception as persist_err:
-                            logger.exception("行程持久化失败: %s", persist_err)
-
-                await manager.send_json(session_id, {"type": "done"})
+                                persisted_trip_input = {
+                                    **trip_input,
+                                    "_draft_id": str(draft.id),
+                                    "_draft_status": draft.status,
+                                    "_validation": draft.validation,
+                                }
+                                tc["input"] = persisted_trip_input
+                                await emit_event(
+                                    "trip_card",
+                                    trip_data=persisted_trip_input,
+                                )
+                        except Exception:
+                            logger.exception("行程草稿持久化失败")
 
                 # ── 持久化助手消息 ──
                 async with AsyncSessionLocal() as db:
@@ -281,7 +378,7 @@ async def chat_websocket_handler(ws: WebSocket, session_id: str) -> None:
                     await db.commit()
 
                     # 用首条消息更新会话标题
-                    if not session.title:
+                    if not session_title:
                         session_obj = (await db.execute(
                             select(ChatSession).where(ChatSession.id == sid)
                         )).scalar_one_or_none()
@@ -289,15 +386,43 @@ async def chat_websocket_handler(ws: WebSocket, session_id: str) -> None:
                             session_obj.title = user_content[:50]
                             await db.commit()
 
+                await run_recorder.finish("completed")
+                await emit_event(
+                    "done",
+                    status="completed",
+                    steps=run_context.step_count,
+                )
+
                 logger.info("回合完成 session=%s, text=%d字, tools=%d",
                             session_id, len(assistant_text), len(all_tool_data))
 
-            except Exception as e:
+            except WebSocketDisconnect:
+                run_context.cancel()
+                await run_recorder.finish("cancelled", "websocket_disconnected")
+                raise
+            except AgentRunError as exc:
+                logger.warning(
+                    "Agent run stopped | session=%s run_id=%s code=%s",
+                    session_id,
+                    run_context.run_id,
+                    exc.code,
+                )
+                await run_recorder.finish("failed", exc.code)
+                await emit_event(
+                    "error",
+                    code=exc.code,
+                    content=exc.public_message,
+                    retryable=True,
+                )
+            except Exception:
                 logger.exception("Agent error for session %s", session_id)
-                await manager.send_json(session_id, {
-                    "type": "error",
-                    "content": f"AI 处理出错: {e}",
-                })
+                await run_recorder.finish("failed", "agent_internal_error")
+                await emit_event(
+                    "error",
+                    code="agent_internal_error",
+                    content="AI 处理暂时失败，请稍后重试。",
+                    retryable=True,
+                )
 
     except WebSocketDisconnect:
         manager.disconnect(session_id)

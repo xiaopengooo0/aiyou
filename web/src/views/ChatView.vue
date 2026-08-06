@@ -97,8 +97,8 @@
             <img src="/brand/aiyou-mark.png" alt="" />
           </div>
           <div class="header-title-group">
-            <span class="header-title">AI 旅行规划师</span>
-            <span class="header-subtitle">自驾路线 · 行程规划 · 景点推荐</span>
+            <span class="header-title">行程规划工作台</span>
+            <span class="header-subtitle">富文本方案 · 实时执行轨迹 · 结构化总览</span>
           </div>
         </div>
         <div class="header-right">
@@ -158,20 +158,23 @@
 
         <!-- 对话消息 -->
         <ChatBubble
-          v-for="msg in messages"
+          v-for="(msg, index) in messages"
           :key="msg.id"
           :role="msg.role"
           :content="msg.content"
           :trip-card="msg.trip_card"
           :tool-calls="msg.tool_calls"
+          :streaming="streaming && index === messages.length - 1 && msg.role === 'assistant'"
         />
 
-        <!-- 加载动画 -->
-        <div v-if="streaming" class="streaming-indicator">
-          <div class="streaming-dots">
-            <span></span><span></span><span></span>
+        <!-- 首个流事件到达前的规划状态 -->
+        <div v-if="showStandalonePlanning" class="planning-placeholder">
+          <img src="/brand/aiyou-mark.png" alt="" />
+          <div class="planning-copy">
+            <strong>正在理解你的出行需求</strong>
+            <span>接下来会查询路线、地点与必要的实时信息</span>
           </div>
-          <span class="streaming-text">正在规划你的旅程...</span>
+          <div class="streaming-dots"><span></span><span></span><span></span></div>
         </div>
       </div>
 
@@ -246,6 +249,14 @@ function buildToolDisplay(name: string, input?: Record<string, unknown>): { titl
     }
   }
 
+  if (name === 'search_content_evidence') {
+    const query = String(input?.query || '路线攻略')
+    return {
+      title: `检索攻略：${query}`,
+      summary: '正在从已采集的文章、视频与公开来源中查找可参考的信息。',
+    }
+  }
+
   if (name === 'create_trip') {
     const tripName = String(input?.trip_name || '行程方案')
     return {
@@ -266,7 +277,7 @@ function parseStoredMessage(message: ChatMessage): ChatMessage {
   try {
     const parsed = JSON.parse(message.content) as {
       text?: string
-      tools?: Array<{ name?: string; input?: Record<string, unknown> }>
+      tools?: Array<{ id?: string; name?: string; input?: Record<string, unknown> }>
     }
 
     if (parsed && (parsed.text !== undefined || Array.isArray(parsed.tools))) {
@@ -283,11 +294,13 @@ function parseStoredMessage(message: ChatMessage): ChatMessage {
               const name = tool.name || 'unknown'
               const display = buildToolDisplay(name, tool.input)
               return {
+                call_id: tool.id,
                 name,
                 input: tool.input,
                 status: 'done' as const,
                 title: display.title,
                 summary: display.summary,
+                completed_at: message.created_at,
               }
             })
           : message.tool_calls,
@@ -303,6 +316,15 @@ function parseStoredMessage(message: ChatMessage): ChatMessage {
 function getActiveAssistantMessage(): ChatMessage | undefined {
   const last = messages.value[messages.value.length - 1]
   return last && last.role === 'assistant' ? last : undefined
+}
+
+function isToolResultError(content?: string): boolean {
+  if (!content) return false
+  const normalized = content.trim().toLowerCase()
+  return normalized.startsWith('error:')
+    || normalized.startsWith('tool_error:')
+    || /"status"\s*:\s*"error"/.test(normalized)
+    || /"success"\s*:\s*false/.test(normalized)
 }
 
 // ── 状态 ──
@@ -321,6 +343,10 @@ let connecting = false                    // 防止重复 connect
 
 // ── 计算属性 ──
 const canSend = computed(() => inputText.value.trim().length > 0 && !streaming.value)
+const showStandalonePlanning = computed(() => {
+  if (!streaming.value) return false
+  return messages.value[messages.value.length - 1]?.role !== 'assistant'
+})
 
 const wsState = computed(() => {
   if (streaming.value) return 'streaming'
@@ -432,7 +458,9 @@ function connectWs(sessionId: string) {
     try {
       const e: WsEvent = JSON.parse(event.data)
 
-      if (e.type === 'text_delta' && e.content) {
+      if (e.type === 'run_started' || e.type === 'step_started' || e.type === 'step_completed') {
+        // Harness 生命周期事件仅用于关联和回放，不创建可见消息。
+      } else if (e.type === 'text_delta' && e.content) {
         // 追加文本到最后一条 assistant 消息
         const last = getActiveAssistantMessage()
         if (last && last.role === 'assistant') {
@@ -461,20 +489,24 @@ function connectWs(sessionId: string) {
         if (!last.tool_calls) last.tool_calls = []
         const display = buildToolDisplay(e.name || 'unknown', e.input)
         last.tool_calls.push({
+          call_id: e.call_id,
           name: e.name || 'unknown',
           input: e.input,
           status: 'running',
           title: display.title,
           summary: display.summary,
+          started_at: new Date().toISOString(),
         })
       } else if (e.type === 'tool_result') {
         // 工具调用完成 — 更新状态
         const last = getActiveAssistantMessage()
         if (last?.tool_calls) {
-          const tc = last.tool_calls.find(t => t.status === 'running')
+          const tc = last.tool_calls.find(t => e.call_id && t.call_id === e.call_id)
+            || last.tool_calls.find(t => t.status === 'running')
           if (tc) {
-            tc.status = 'done'
+            tc.status = isToolResultError(e.content) ? 'error' : 'done'
             tc.result = e.content
+            tc.completed_at = new Date().toISOString()
           }
         }
       } else if (e.type === 'trip_card') {
@@ -495,6 +527,12 @@ function connectWs(sessionId: string) {
         streaming.value = false
       } else if (e.type === 'error') {
         streaming.value = false
+        const last = getActiveAssistantMessage()
+        last?.tool_calls?.filter(tool => tool.status === 'running').forEach((tool) => {
+          tool.status = 'error'
+          tool.result = e.content
+          tool.completed_at = new Date().toISOString()
+        })
         console.error('[WS] server error:', e.content)
       }
 
@@ -1024,12 +1062,34 @@ function scrollToBottom() {
   line-height: 1.3;
 }
 
-/* ── 加载动画 ── */
-.streaming-indicator {
+/* ── 首个流事件前的规划状态 ── */
+.planning-placeholder {
   display: flex;
+  width: min(100%, 920px);
   align-items: center;
-  gap: 10px;
-  padding: 14px 0;
+  gap: 11px;
+  margin: 0 auto 24px;
+  padding: 12px 14px;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: 15px;
+  background: rgba(251, 250, 246, 0.75);
+}
+.planning-placeholder img {
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+}
+.planning-copy {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+}
+.planning-copy strong { color: var(--color-text); font-size: 12.5px; }
+.planning-copy span { color: var(--color-text-muted); font-size: 11px; }
+.planning-placeholder .streaming-dots {
+  flex: 0 0 auto;
 }
 .streaming-dots {
   display: flex;
@@ -1044,11 +1104,6 @@ function scrollToBottom() {
 }
 .streaming-dots span:nth-child(2) { animation-delay: 0.2s; }
 .streaming-dots span:nth-child(3) { animation-delay: 0.4s; }
-.streaming-text {
-  font-size: var(--text-sm);
-  color: var(--color-text-muted);
-}
-
 /* ── 输入栏 ── */
 .input-bar {
   padding: 14px 28px 18px;
@@ -1057,6 +1112,8 @@ function scrollToBottom() {
 }
 .input-wrapper {
   display: flex;
+  width: min(100%, 920px);
+  margin: 0 auto;
   align-items: flex-end;
   gap: 8px;
   background: var(--color-surface-warm);
@@ -1108,7 +1165,9 @@ function scrollToBottom() {
   box-shadow: 0 4px 12px rgba(21, 83, 168, 0.35);
 }
 .input-hint {
-  margin: 6px 0 0 4px;
+  width: min(100%, 920px);
+  margin: 6px auto 0;
+  padding-left: 4px;
   font-size: var(--text-xs);
   color: var(--color-text-muted);
   letter-spacing: 0.2px;

@@ -134,25 +134,21 @@
         </div>
       </div>
 
-      <!-- Discover Results -->
+      <!-- Task accepted -->
       <Transition name="results">
         <div v-if="discoverResult" class="card results-card">
           <div class="card-accent green"></div>
           <div class="card-body">
-            <h2 class="section-title">搜索结果</h2>
+            <h2 class="section-title">本次搜索任务</h2>
 
             <div class="results-grid">
               <div class="result-stat">
-                <div class="result-value">{{ discoverResult.sources_created }}</div>
-                <div class="result-label">内容来源</div>
+                <div class="result-value accent">{{ discoverResult.progress }}%</div>
+                <div class="result-label">当前进度</div>
               </div>
               <div class="result-stat">
-                <div class="result-value accent">{{ discoverResult.facts_extracted }}</div>
-                <div class="result-label">结构化信息</div>
-              </div>
-              <div v-if="discoverResult.errors > 0" class="result-stat">
-                <div class="result-value danger">{{ discoverResult.errors }}</div>
-                <div class="result-label">错误</div>
+                <div class="result-value">{{ statusLabel(discoverResult.status) }}</div>
+                <div class="result-label">任务状态</div>
               </div>
             </div>
 
@@ -161,7 +157,7 @@
                 查看内容来源
               </button>
               <span class="task-id-label">
-                任务: <code>{{ discoverResult.task_id }}</code>
+                任务: <code>{{ discoverResult.id }}</code>
               </span>
             </div>
           </div>
@@ -198,10 +194,15 @@
               </div>
               <div v-if="task.error_message" class="task-error">{{ task.error_message }}</div>
               <div v-if="task.result_summary" class="task-summary">{{ task.result_summary }}</div>
+              <div class="task-progress"><i :style="{ width: `${task.progress}%` }"></i></div>
             </div>
-            <div class="task-status-badge" :class="task.status">
-              <span v-if="task.status === 'running'" class="spinner-sm"></span>
-              {{ statusLabel(task.status) }}
+            <div class="task-card-actions">
+              <div class="task-status-badge" :class="task.status">
+                <span v-if="task.status === 'running'" class="spinner-sm"></span>
+                {{ statusLabel(task.status) }} · {{ task.stage }}
+              </div>
+              <button v-if="task.status === 'pending' || task.status === 'running'" type="button" @click="cancelTask(task.id)">取消</button>
+              <button v-else-if="task.status === 'failed' || task.status === 'partial_success' || task.status === 'cancelled'" type="button" @click="retryTask(task.id)">重试失败项</button>
             </div>
           </div>
         </div>
@@ -212,8 +213,8 @@
 
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
-import { contentApi } from '@/api'
-import type { DiscoverResponse, CollectionTask } from '@/types'
+import { contentApi, streamCollectionTaskEvents } from '@/api'
+import type { CollectionTask, CollectionTaskEvent } from '@/types'
 
 // ── Platform Options ──
 const platformOptions = [
@@ -246,12 +247,15 @@ const form = reactive({
 const showAdvanced = ref(false)
 const searching = ref(false)
 const searchError = ref('')
-const discoverResult = ref<DiscoverResponse | null>(null)
+const discoverResult = ref<CollectionTask | null>(null)
 
 const tasks = ref<CollectionTask[]>([])
 const tasksLoading = ref(true)
 
 let refreshTimer: ReturnType<typeof setInterval> | null = null
+let eventAbort: AbortController | null = null
+const latestEventId = ref(0)
+let watchedTaskId: string | null = null
 
 // ── Computed ──
 const canSearch = computed(() => form.query.trim().length > 0 && form.platforms.length > 0 && !searching.value)
@@ -267,11 +271,19 @@ function togglePlatform(value: string) {
 }
 
 function statusLabel(status: string): string {
-  const map: Record<string, string> = { pending: '等待中', running: '运行中', completed: '已完成', failed: '失败' }
+  const map: Record<string, string> = {
+    pending: '等待中',
+    running: '运行中',
+    completed: '已完成',
+    partial_success: '部分完成',
+    failed: '失败',
+    cancelled: '已取消',
+  }
   return map[status] ?? status
 }
 
-function formatTaskTime(iso: string): string {
+function formatTaskTime(iso: string | null): string {
+  if (!iso) return '--'
   const d = new Date(iso)
   const month = String(d.getMonth() + 1).padStart(2, '0')
   const day = String(d.getDate()).padStart(2, '0')
@@ -303,6 +315,8 @@ async function startDiscover() {
     const { data } = await contentApi.discover(params)
     discoverResult.value = data
     await fetchTasks()
+    startRefresh()
+    watchTask(data.id)
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : '搜索请求失败'
     searchError.value = msg
@@ -311,10 +325,43 @@ async function startDiscover() {
   }
 }
 
+function watchTask(taskId: string) {
+  if (watchedTaskId !== taskId) latestEventId.value = 0
+  watchedTaskId = taskId
+  eventAbort?.abort()
+  eventAbort = new AbortController()
+  void streamCollectionTaskEvents(
+    taskId,
+    (event: CollectionTaskEvent) => {
+      latestEventId.value = event.id
+      void fetchTasks()
+    },
+    { afterId: latestEventId.value, signal: eventAbort.signal },
+  ).catch((error: unknown) => {
+    if (!(error instanceof DOMException && error.name === 'AbortError')) startRefresh()
+  })
+}
+
+async function cancelTask(taskId: string) {
+  await contentApi.cancelCollectionTask(taskId)
+  await fetchTasks()
+}
+
+async function retryTask(taskId: string) {
+  const { data } = await contentApi.retryCollectionTask(taskId)
+  discoverResult.value = data
+  await fetchTasks()
+  watchTask(data.id)
+}
+
 async function fetchTasks() {
   try {
     const { data } = await contentApi.listCollectionTasks()
     tasks.value = data ?? []
+    if (discoverResult.value) {
+      const latest = tasks.value.find(task => task.id === discoverResult.value?.id)
+      if (latest) discoverResult.value = latest
+    }
   } catch {
     tasks.value = []
   } finally {
@@ -348,32 +395,26 @@ onMounted(async () => {
   await fetchTasks()
   if (hasRunningTasks()) {
     startRefresh()
+    const active = tasks.value.find(task => task.status === 'running' || task.status === 'pending')
+    if (active) watchTask(active.id)
   }
 })
 
 onUnmounted(() => {
   stopRefresh()
+  eventAbort?.abort()
 })
 </script>
 
 <style scoped>
-/* ═══ CSS Variables (match ContentSourcesView) ═══ */
+/* ═══ Page variables ═══ */
 .crawl-page {
-  --color-bg: #0a0f1a;
-  --color-surface: #111827;
-  --color-border: rgba(148, 163, 184, 0.12);
-  --color-primary: #3b82f6;
-  --color-primary-ghost: rgba(59, 130, 246, 0.08);
-  --color-text: #f1f5f9;
-  --color-text-secondary: #94a3b8;
-  --color-text-muted: #64748b;
+  /* Brand colors come from global.css. Keep only states that are local to
+     this page; overriding the global text colors here made the later light
+     theme render white input text on a warm-white field. */
   --color-danger: #ef4444;
   --color-danger-ghost: rgba(239, 68, 68, 0.08);
-  --color-accent: #f59e0b;
   --color-success: #22c55e;
-  --radius-sm: 8px;
-  --radius-lg: 14px;
-  --shadow-sm: 0 1px 3px rgba(0,0,0,.3);
   font-family: 'Inter', system-ui, -apple-system, sans-serif;
   color: var(--color-text);
   min-height: 100vh;
@@ -450,11 +491,24 @@ onUnmounted(() => {
 .form-input {
   background: var(--color-bg); border: 1px solid var(--color-border);
   color: var(--color-text); padding: 10px 14px; border-radius: var(--radius-sm);
+  caret-color: var(--color-primary);
+  -webkit-text-fill-color: var(--color-text);
   font-size: 14px; font-family: inherit; outline: none;
   transition: border-color .2s;
 }
 .form-input:focus { border-color: var(--color-primary); }
-.form-input::placeholder { color: var(--color-text-muted); }
+.form-input::placeholder {
+  color: var(--color-text-muted);
+  -webkit-text-fill-color: var(--color-text-muted);
+  opacity: 1;
+}
+.form-input:-webkit-autofill,
+.form-input:-webkit-autofill:hover,
+.form-input:-webkit-autofill:focus {
+  -webkit-text-fill-color: var(--color-text);
+  caret-color: var(--color-primary);
+  box-shadow: 0 0 0 1000px var(--color-surface-warm) inset;
+}
 
 .platform-chips { display: flex; flex-wrap: wrap; gap: 8px; }
 .platform-chip {
@@ -602,7 +656,13 @@ onUnmounted(() => {
 .task-status-badge.running { background: rgba(59,130,246,.1); color: #60a5fa; }
 .task-status-badge.completed { background: rgba(34,197,94,.1); color: #34d399; }
 .task-status-badge.failed { background: rgba(239,68,68,.1); color: #f87171; }
+.task-status-badge.partial_success { background: rgba(245,158,11,.12); color: #d97706; }
+.task-status-badge.cancelled { background: rgba(100,116,139,.1); color: #64748b; }
 .task-status-badge .spinner-sm { width: 10px; height: 10px; border-width: 1.5px; }
+.task-progress { width: min(360px, 100%); height: 4px; margin-top: 8px; overflow: hidden; border-radius: 999px; background: rgba(100,116,139,.16); }
+.task-progress i { display: block; height: 100%; border-radius: inherit; background: var(--color-primary); transition: width .25s ease; }
+.task-card-actions { display: grid; justify-items: end; gap: 8px; }
+.task-card-actions button { padding: 5px 9px; border: 1px solid var(--color-border); border-radius: 8px; background: transparent; color: var(--color-text-secondary); cursor: pointer; }
 
 /* ═══ Loading ═══ */
 .loading-state {

@@ -216,19 +216,17 @@ def _extract_actual_url(raw_url: str) -> str:
 def _parse_bing_html(html: str, max_results: int) -> list[StructuredSearchResult]:
     """Parse Bing CN HTML response into structured results.
 
-    When using Bing CN as backend, site: filtering is unreliable,
-    so we accept all results and infer source_type from URL domain.
-    Snippet is attached as article body_text so the expand panel has content.
+    Bing CN's ``site:`` handling is unreliable, so filtering must be enforced
+    locally.  Accepting arbitrary results here would incorrectly label Zhihu
+    or open-web pages as Xiaohongshu notes.
     """
     from services.search_backends.bing_html_parser import parse_bing_html
-    from services.search_backends import infer_source_type_from_url
 
-    raw = parse_bing_html(html, max_results, url_pattern=None)
+    raw = parse_bing_html(html, max_results, url_pattern=_XHS_URL_PATTERN)
     results: list[StructuredSearchResult] = []
     for url, title, snippet in raw:
-        source_hint = infer_source_type_from_url(url)
         article_data = None
-        if snippet and source_hint != "bilibili":
+        if snippet:
             from services.search_result_mapper import ArticleData
             article_data = ArticleData(
                 body_text=snippet[:2000],
@@ -238,7 +236,7 @@ def _parse_bing_html(html: str, max_results: int) -> list[StructuredSearchResult
             StructuredSearchResult(
                 url=url,
                 title=title[:300],
-                source_type_hint=source_hint,
+                source_type_hint="xhs",
                 summary=snippet[:500] if snippet else None,
                 language=_DEFAULT_LANGUAGE,
                 article=article_data,
@@ -292,11 +290,12 @@ class XiaohongshuSearchCollector:
         if not query or not query.strip():
             return []
 
-        # Bing CN ignores site: operator — use plain keywords, rely on URL pattern filtering.
+        # Bing CN ignores site: operator — add a platform keyword and enforce
+        # the URL pattern locally after parsing.
         # DDG backend uses site: prefix as before.
         backend_name = type(self._backend).__name__
         if "Bing" in backend_name:
-            full_query = query.strip()
+            full_query = f"{query.strip()} 小红书"
         else:
             full_query = f"{_XHS_SITE_PREFIX} {query.strip()}"
         logger.info("XHS search: %r (max_results=%d)", full_query, max_results)

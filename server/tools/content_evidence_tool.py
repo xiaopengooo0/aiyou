@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any
 
 from sqlalchemy import Text, cast, or_, select
@@ -14,6 +15,7 @@ from sqlalchemy import Text, cast, or_, select
 from db.session import AsyncSessionLocal
 from models.db import (
     ContentSource,
+    ContentFact,
     POIContentLink,
     RouteContentLink,
     TravelArticle,
@@ -24,7 +26,53 @@ from models.enums import ContentSourceStatus
 logger = logging.getLogger(__name__)
 
 
-async def search_content_evidence(query: str, limit: int = 5) -> str:
+_QUERY_NOISE = (
+    "自驾游", "自驾", "旅游", "游玩", "旅行", "攻略", "路线规划", "路线",
+    "行程", "避坑", "小众景点", "热门景点", "景点", "推荐", "怎么玩",
+)
+
+
+def _extract_search_terms(query: str, destination: str | None = None) -> list[str]:
+    """把自然语言攻略查询降维为可命中采集库的地点/主题词。"""
+    candidates: list[str] = []
+    if destination and destination.strip():
+        candidates.append(destination.strip())
+
+    cleaned = re.sub(r"[一二两三四五六七八九十\d]+天(?:[一二两三四五六七八九十\d]+晚)?", "", query)
+    for token in _QUERY_NOISE:
+        cleaned = cleaned.replace(token, " ")
+    candidates.extend(re.split(r"[\s,，、/|;；:：]+", cleaned))
+
+    terms: list[str] = []
+    for candidate in candidates:
+        value = candidate.strip()
+        if len(value) < 2:
+            continue
+        variants = [value]
+        if value.endswith(("岛", "市", "县")) and len(value) > 2:
+            variants.append(value[:-1])
+        # “福建平潭”这类省市连写查询，补充末尾常见的 2~4 字目的地词。
+        if len(value) >= 4:
+            variants.extend(value[-length:] for length in range(2, min(4, len(value)) + 1))
+        for variant in variants:
+            if len(variant) >= 2 and variant not in terms:
+                terms.append(variant)
+    return terms or [query.strip()]
+
+
+def _match_any(terms: list[str], *columns: Any) -> Any:
+    return or_(*(
+        column.ilike(f"%{term}%")
+        for term in terms
+        for column in columns
+    ))
+
+
+async def search_content_evidence(
+    query: str,
+    limit: int = 5,
+    destination: str | None = None,
+) -> str:
     """搜索内容证据：文章、视频、POI/路线关联。
 
     在 content_sources、travel_articles、travel_videos、poi_content_links
@@ -37,7 +85,7 @@ async def search_content_evidence(query: str, limit: int = 5) -> str:
     Returns:
         JSON 字符串，包含 evidence_items 列表
     """
-    pattern = f"%{query}%"
+    terms = _extract_search_terms(query, destination)
     items: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
 
@@ -47,10 +95,7 @@ async def search_content_evidence(query: str, limit: int = 5) -> str:
             select(ContentSource)
             .where(
                 ContentSource.status == ContentSourceStatus.ACTIVE,
-                or_(
-                    ContentSource.title.ilike(pattern),
-                    ContentSource.summary.ilike(pattern),
-                ),
+                _match_any(terms, ContentSource.title, ContentSource.summary),
             )
             .order_by(ContentSource.created_at.desc())
             .limit(limit)
@@ -65,10 +110,12 @@ async def search_content_evidence(query: str, limit: int = 5) -> str:
             .join(ContentSource, TravelArticle.content_source_id == ContentSource.id)
             .where(
                 ContentSource.status == ContentSourceStatus.ACTIVE,
-                or_(
-                    ContentSource.title.ilike(pattern),
-                    ContentSource.summary.ilike(pattern),
-                    cast(TravelArticle.key_points, Text).ilike(pattern),
+                _match_any(
+                    terms,
+                    ContentSource.title,
+                    ContentSource.summary,
+                    TravelArticle.body_text,
+                    cast(TravelArticle.key_points, Text),
                 ),
             )
             .order_by(ContentSource.created_at.desc())
@@ -95,11 +142,13 @@ async def search_content_evidence(query: str, limit: int = 5) -> str:
             .join(ContentSource, TravelVideo.content_source_id == ContentSource.id)
             .where(
                 ContentSource.status == ContentSourceStatus.ACTIVE,
-                or_(
-                    ContentSource.title.ilike(pattern),
-                    ContentSource.summary.ilike(pattern),
-                    TravelVideo.platform.ilike(pattern),
-                    TravelVideo.video_id.ilike(pattern),
+                _match_any(
+                    terms,
+                    ContentSource.title,
+                    ContentSource.summary,
+                    TravelVideo.transcript,
+                    TravelVideo.platform,
+                    TravelVideo.video_id,
                 ),
             )
             .order_by(ContentSource.created_at.desc())
@@ -128,7 +177,7 @@ async def search_content_evidence(query: str, limit: int = 5) -> str:
             .join(ContentSource, POIContentLink.content_source_id == ContentSource.id)
             .where(
                 ContentSource.status == ContentSourceStatus.ACTIVE,
-                POIContentLink.poi_name.ilike(pattern),
+                _match_any(terms, POIContentLink.poi_name, POIContentLink.context_snippet),
             )
             .order_by(POIContentLink.created_at.desc())
             .limit(limit)
@@ -155,9 +204,11 @@ async def search_content_evidence(query: str, limit: int = 5) -> str:
             .join(ContentSource, RouteContentLink.content_source_id == ContentSource.id)
             .where(
                 ContentSource.status == ContentSourceStatus.ACTIVE,
-                or_(
-                    ContentSource.title.ilike(pattern),
-                    ContentSource.summary.ilike(pattern),
+                _match_any(
+                    terms,
+                    ContentSource.title,
+                    ContentSource.summary,
+                    RouteContentLink.context_snippet,
                 ),
             )
             .order_by(RouteContentLink.created_at.desc())
@@ -178,17 +229,66 @@ async def search_content_evidence(query: str, limit: int = 5) -> str:
                 "key_points": None,
             })
 
+        # ── 6. ContentFacts（采集内容已提取的景点/路线/避坑事实） ──
+        result = await session.execute(
+            select(ContentFact, ContentSource)
+            .join(ContentSource, ContentFact.content_source_id == ContentSource.id)
+            .where(
+                ContentSource.status == ContentSourceStatus.ACTIVE,
+                ContentFact.review_status.in_(("accepted", "corrected", "pending")),
+                _match_any(
+                    terms,
+                    ContentFact.subject_name,
+                    ContentFact.predicate,
+                    cast(ContentFact.value, Text),
+                ),
+            )
+            .order_by(ContentFact.confidence.desc(), ContentFact.created_at.desc())
+            .limit(limit * 2)
+        )
+        for fact, cs in result.all():
+            fact_data = {
+                "subject_name": fact.subject_name,
+                "predicate": fact.predicate,
+                "value": fact.value,
+                "confidence": float(fact.confidence),
+                "review_status": fact.review_status,
+            }
+            existing_item = next(
+                (item for item in items if item.get("url") == cs.url),
+                None,
+            )
+            if existing_item is not None:
+                existing_item.setdefault("facts", []).append(fact_data)
+                continue
+            seen_urls.add(cs.url)
+            items.append({
+                "source_type": "content_fact",
+                "title": cs.title,
+                "url": cs.url,
+                "author": cs.author,
+                "summary": cs.summary,
+                "platform": _source_platform(cs),
+                "relevance": "content_fact_match",
+                "facts": [fact_data],
+            })
+
     logger.info(
         "search_content_evidence | query=%s total_items=%s",
         query, len(items),
     )
     if not items:
         return json.dumps(
-            {"evidence_items": [], "message": f"未找到与 '{query}' 相关的内容证据"},
+            {
+                "query": query,
+                "query_terms": terms,
+                "evidence_items": [],
+                "message": f"未找到与 '{query}' 相关的内容证据",
+            },
             ensure_ascii=False,
         )
     return json.dumps(
-        {"evidence_items": items[:limit * 3]},
+        {"query": query, "query_terms": terms, "evidence_items": items[:limit * 3]},
         ensure_ascii=False,
         default=str,
     )
@@ -202,10 +302,15 @@ def _content_source_item(cs: ContentSource) -> dict[str, Any]:
         "url": cs.url,
         "author": cs.author,
         "summary": cs.summary,
-        "platform": None,
+        "platform": _source_platform(cs),
         "relevance": "content_source_match",
         "key_points": None,
     }
+
+
+def _source_platform(cs: ContentSource) -> str | None:
+    metadata = cs.extra_metadata or {}
+    return metadata.get("platform") or metadata.get("source_platform")
 
 
 # ── Anthropic Tool Schema ──
@@ -221,6 +326,10 @@ SEARCH_CONTENT_EVIDENCE_TOOL_SCHEMA = {
             "type": "integer",
             "description": "每类内容最多返回条数",
             "default": 5,
+        },
+        "destination": {
+            "type": "string",
+            "description": "明确的目的地名称，用于从自然语言查询中稳定召回采集内容",
         },
     },
     "required": ["query"],

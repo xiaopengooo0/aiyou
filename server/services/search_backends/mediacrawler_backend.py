@@ -1,6 +1,6 @@
 """MediaCrawler HTTP API backend.
 
-Calls a running MediaCrawler FastAPI server (default ``http://localhost:8080``)
+Calls a running MediaCrawler FastAPI server (default ``http://127.0.0.1:8080``)
 to perform platform-native keyword searches and retrieve structured JSON results.
 
 Flow:
@@ -11,13 +11,14 @@ Flow:
 
 Usage::
 
-    backend = MediaCrawlerBackend(base_url="http://localhost:8080")
+    backend = MediaCrawlerBackend(base_url="http://127.0.0.1:8080")
     results = backend.search("xhs", "大理 自驾攻略", cookies="...")
 """
 
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from typing import Any, Callable
 
@@ -35,7 +36,7 @@ logger = logging.getLogger(__name__)
 # Defaults
 # ────────────────────────────────────────────
 
-_DEFAULT_BASE_URL = "http://localhost:8080"
+_DEFAULT_BASE_URL = "http://127.0.0.1:8080"
 _DEFAULT_TIMEOUT = 30          # per-HTTP-request timeout (seconds)
 _DEFAULT_POLL_INTERVAL = 5     # status poll interval (seconds)
 _DEFAULT_MAX_WAIT = 600        # max total wait for a crawl task (seconds)
@@ -273,6 +274,7 @@ class MediaCrawlerBackend:
         base_url: str = _DEFAULT_BASE_URL,
         cookies: str = "",
         login_type: str = "cookie",
+        headless: bool = True,
         timeout: int = _DEFAULT_TIMEOUT,
         poll_interval: int = _DEFAULT_POLL_INTERVAL,
         max_wait: int = _DEFAULT_MAX_WAIT,
@@ -280,9 +282,14 @@ class MediaCrawlerBackend:
         self._base_url = base_url.rstrip("/")
         self._cookies = cookies
         self._login_type = login_type
+        self._headless = headless
         self._timeout = timeout
         self._poll_interval = poll_interval
         self._max_wait = max_wait
+        # MediaCrawler exposes a single global crawler process.  All platform
+        # collectors share this backend instance, so the complete
+        # start -> wait -> read transaction must be serialized.
+        self._crawl_lock = threading.Lock()
 
     # ── Public API ───────────────────────────
 
@@ -328,26 +335,30 @@ class MediaCrawlerBackend:
 
         effective_cookies = cookies or self._cookies
 
-        logger.info(
-            "MediaCrawler search: platform=%s query=%r max=%d",
-            mc_platform, query, max_results,
-        )
+        with self._crawl_lock:
+            logger.info(
+                "MediaCrawler search: platform=%s query=%r max=%d",
+                mc_platform, query, max_results,
+            )
 
-        # 1. Check server health
-        self._health_check()
-
-        # 2. Start crawl
-        self._start_crawl(
-            platform=mc_platform,
-            keywords=query,
-            cookies=effective_cookies,
-        )
-
-        # 3. Poll until done
-        self._wait_for_completion()
-
-        # 4. Read results
-        raw_items = self._fetch_results(mc_platform, limit=max_results)
+            # MediaCrawler has one process-wide task slot. Keeping these
+            # operations under the same lock prevents one platform from
+            # waiting for another platform's crawl and then reading the wrong
+            # result file.
+            self._health_check()
+            crawl_started_at = time.time()
+            self._start_crawl(
+                platform=mc_platform,
+                keywords=query,
+                cookies=effective_cookies,
+            )
+            self._wait_for_completion()
+            raw_items = self._fetch_results(
+                mc_platform,
+                query=query,
+                modified_after=crawl_started_at,
+                limit=max_results,
+            )
 
         # 5. Map to StructuredSearchResult
         mapper = _RESULT_MAPPERS.get(mc_platform)
@@ -407,22 +418,26 @@ class MediaCrawlerBackend:
             "login_type": self._login_type,
             "crawler_type": "search",
             "keywords": keywords,
-            "save_option": "jsonl",
+            # The current MediaCrawler data API lists and previews JSON files
+            # reliably; JSONL output is not consistently included by /api/data/files.
+            "save_option": "json",
             "cookies": cookies,
             "enable_comments": False,
             "enable_sub_comments": False,
-            "headless": True,
+            "headless": self._headless,
         }
 
         with httpx.Client(timeout=self._timeout) as client:
-            resp = client.post(
-                f"{self._base_url}/api/crawler/start",
-                json=payload,
-            )
+            resp = client.post(f"{self._base_url}/api/crawler/start", json=payload)
 
         if resp.status_code == 400 and "already running" in resp.text.lower():
-            logger.warning("MediaCrawler already has a running task, waiting for it")
-            return
+            # An independently-started task may still occupy the global slot.
+            # Wait for it, then start this request for real; never treat that
+            # other task as if it produced our platform results.
+            logger.warning("MediaCrawler already has a running task; waiting and retrying")
+            self._wait_for_completion()
+            with httpx.Client(timeout=self._timeout) as client:
+                resp = client.post(f"{self._base_url}/api/crawler/start", json=payload)
 
         if resp.status_code >= 400:
             raise MediaCrawlerTaskError(
@@ -461,23 +476,26 @@ class MediaCrawlerBackend:
         self,
         platform: str,
         *,
+        query: str,
+        modified_after: float,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
-        """Fetch JSONL result files for *platform* from MediaCrawler."""
+        """Fetch fresh JSON result files for *platform* from MediaCrawler."""
         with httpx.Client(timeout=self._timeout) as client:
-            # List files for this platform
+            # The crawler is explicitly configured to write JSON. Querying
+            # JSON first avoids accidentally preferring an older JSONL file.
             files_resp = client.get(
                 f"{self._base_url}/api/data/files",
-                params={"platform": platform, "file_type": "jsonl"},
+                params={"platform": platform, "file_type": "json"},
             )
             files_resp.raise_for_status()
             files_data = files_resp.json().get("files", [])
 
             if not files_data:
-                # Try JSON files too
+                # Compatibility with older MediaCrawler installations.
                 files_resp = client.get(
                     f"{self._base_url}/api/data/files",
-                    params={"platform": platform, "file_type": "json"},
+                    params={"platform": platform, "file_type": "jsonl"},
                 )
                 files_resp.raise_for_status()
                 files_data = files_resp.json().get("files", [])
@@ -494,21 +512,32 @@ class MediaCrawlerBackend:
             for file_info in files_data:
                 file_path = file_info.get("path", "")
                 file_name = file_info.get("name", "")
+                modified_at = float(file_info.get("modified_at") or 0)
 
                 # Prefer content files over comment files
                 if "comment" in file_name.lower():
                     continue
+                if modified_at + 1 < modified_after:
+                    continue
+
+                preview_limit = max(limit, int(file_info.get("record_count") or 0))
 
                 preview_resp = client.get(
                     f"{self._base_url}/api/data/files/{file_path}",
-                    params={"preview": True, "limit": limit},
+                    params={"preview": True, "limit": preview_limit},
                 )
                 if preview_resp.status_code != 200:
                     continue
 
                 data = preview_resp.json().get("data", [])
                 if isinstance(data, list):
-                    all_items.extend(data)
+                    expected_query = query.strip()
+                    all_items.extend(
+                        item
+                        for item in data
+                        if not str(item.get("source_keyword") or "").strip()
+                        or str(item.get("source_keyword") or "").strip() == expected_query
+                    )
 
                 if len(all_items) >= limit:
                     break
@@ -549,6 +578,21 @@ class MediaCrawlerCollector:
         self._backend = backend or MediaCrawlerBackend()
         # Optional fallback collector (e.g. Bing CN) when MediaCrawler is unavailable
         self._fallback = fallback
+        self.last_backend = "mediacrawler"
+        self.last_degraded = False
+        self.last_warning: str | None = None
+
+    def _fallback_backend_name(self) -> str:
+        if self._fallback is None:
+            return "unavailable"
+        backend = getattr(self._fallback, "_backend", None)
+        name = type(backend).__name__ if backend is not None else type(self._fallback).__name__
+        aliases = {
+            "HttpxBingCnBackend": "bing_cn",
+            "SogouZhihuBackend": "sogou_zhihu",
+            "HttpxDuckDuckGoBackend": "duckduckgo",
+        }
+        return aliases.get(name, name)
 
     def search(
         self,
@@ -564,6 +608,10 @@ class MediaCrawlerCollector:
         If MediaCrawler returns 0 results (e.g. no login cookies configured),
         falls back to the search-engine backend for actual results.
         """
+        self.last_backend = "mediacrawler"
+        self.last_degraded = False
+        self.last_warning = None
+
         if self._backend.is_available():
             try:
                 results = self._backend.search_platform(
@@ -575,24 +623,33 @@ class MediaCrawlerCollector:
                     return results
                 # MC returned empty — likely no login cookies, try fallback
                 if self._fallback is not None:
+                    self.last_backend = self._fallback_backend_name()
+                    self.last_degraded = True
+                    self.last_warning = "MediaCrawler 返回空结果，已切换公开搜索回退"
                     logger.info(
                         "MediaCrawler returned 0 results for %s, using fallback",
                         self._platform,
                     )
                     return self._fallback.search(query, max_results=max_results)
                 return []
-            except MediaCrawlerError:
+            except MediaCrawlerError as exc:
+                self.last_degraded = True
+                self.last_warning = f"MediaCrawler 执行失败：{str(exc)[:240]}；已尝试公开搜索回退"
                 logger.warning(
                     "MediaCrawler failed for %s, trying fallback",
                     self._platform,
                     exc_info=True,
                 )
                 if self._fallback is not None:
+                    self.last_backend = self._fallback_backend_name()
                     return self._fallback.search(query, max_results=max_results)
                 return []
         else:
             # MediaCrawler not running — use fallback if available
+            self.last_degraded = True
+            self.last_warning = "MediaCrawler 未启动，已切换公开搜索回退"
             if self._fallback is not None:
+                self.last_backend = self._fallback_backend_name()
                 logger.info(
                     "MediaCrawler unavailable for %s, using fallback",
                     self._platform,

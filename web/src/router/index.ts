@@ -47,8 +47,8 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/discover/crawl',
     name: 'CrawlManager',
-    component: () => import('@/views/CrawlManagerView.vue'),
-    meta: { title: '搜索发现', requiresAuth: true },
+    component: () => import('@/views/CollectionAdminView.vue'),
+    meta: { title: '采集管理', requiresAuth: true },
   },
   {
     path: '/profile',

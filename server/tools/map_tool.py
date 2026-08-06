@@ -205,6 +205,7 @@ async def search_poi_raw(
     city: str | None = None,
     types: str | None = None,
     radius: int = 5000,
+    city_limit: bool = False,
 ) -> list[dict]:
     """POI 搜索 — 返回结构化数据列表。
 
@@ -222,6 +223,8 @@ async def search_poi_raw(
         params["radius"] = radius
     if city:
         params["city"] = city
+        if city_limit:
+            params["citylimit"] = "true"
     if types:
         params["types"] = types
     async with httpx.AsyncClient(timeout=10) as client:
@@ -243,6 +246,9 @@ async def search_poi_raw(
             "lat": lat_lng[1] if len(lat_lng) == 2 else "",
             "lng": lat_lng[0] if len(lat_lng) == 2 else "",
             "tel": poi.get("tel", ""),
+            "province": poi.get("pname", ""),
+            "city": poi.get("cityname", ""),
+            "district": poi.get("adname", ""),
         })
     return results
 

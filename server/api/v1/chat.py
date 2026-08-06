@@ -9,10 +9,75 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.dependencies import get_current_user, get_db
-from models.db import ChatMessage, ChatSession, User
-from models.schemas import ChatMessageOut, ChatSessionCreate, ChatSessionOut
+from models.db import AgentRun, AgentStep, AgentToolCall, ChatMessage, ChatSession, Trip, User
+from models.schemas import (
+    ChatMessageOut,
+    ChatSessionCreate,
+    ChatSessionOut,
+    AgentRunDetailOut,
+    AgentRunOut,
+    AgentStepOut,
+    AgentToolCallOut,
+    TripDraftConfirmOut,
+)
+from services.trip_draft_service import TripDraftConflictError, confirm_trip_draft
 
 router = APIRouter()
+
+
+@router.get("/sessions/{session_id}/runs", response_model=list[AgentRunOut])
+async def list_agent_runs(
+    session_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[AgentRunOut]:
+    result = await db.execute(
+        select(AgentRun)
+        .where(AgentRun.session_id == session_id, AgentRun.user_id == user.id)
+        .order_by(AgentRun.started_at.desc())
+    )
+    return [AgentRunOut.model_validate(item) for item in result.scalars().all()]
+
+
+@router.get("/runs/{run_id}", response_model=AgentRunDetailOut)
+async def get_agent_run(
+    run_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> AgentRunDetailOut:
+    run_result = await db.execute(
+        select(AgentRun).where(AgentRun.id == run_id, AgentRun.user_id == user.id)
+    )
+    run = run_result.scalar_one_or_none()
+    if run is None:
+        raise HTTPException(status_code=404, detail="Agent Run 不存在")
+    steps = (await db.execute(
+        select(AgentStep).where(AgentStep.run_id == run.id).order_by(AgentStep.step_index)
+    )).scalars().all()
+    tools = (await db.execute(
+        select(AgentToolCall).where(AgentToolCall.run_id == run.id).order_by(AgentToolCall.started_at)
+    )).scalars().all()
+    return AgentRunDetailOut(
+        run=AgentRunOut.model_validate(run),
+        steps=[AgentStepOut.model_validate(item) for item in steps],
+        tool_calls=[AgentToolCallOut.model_validate(item) for item in tools],
+    )
+
+
+@router.post("/drafts/{draft_id}/confirm", response_model=TripDraftConfirmOut)
+async def confirm_draft(
+    draft_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> TripDraftConfirmOut:
+    """用户明确确认后，才把 TripDraft 提交为正式行程。"""
+    try:
+        result = await confirm_trip_draft(draft_id, user.id, db)
+    except TripDraftConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if result is None:
+        raise HTTPException(status_code=404, detail="行程草稿不存在")
+    return result
 
 
 @router.get("/sessions", response_model=list[ChatSessionOut])
@@ -36,6 +101,12 @@ async def create_session(
     db: AsyncSession = Depends(get_db),
 ) -> ChatSessionOut:
     """创建对话会话。"""
+    if body.trip_id is not None:
+        owned_trip = await db.execute(
+            select(Trip.id).where(Trip.id == body.trip_id, Trip.user_id == user.id)
+        )
+        if owned_trip.scalar_one_or_none() is None:
+            raise HTTPException(status_code=404, detail="关联行程不存在")
     session = ChatSession(
         user_id=user.id,
         trip_id=body.trip_id,

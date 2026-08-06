@@ -19,6 +19,7 @@ Extension points:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
@@ -56,6 +57,9 @@ class PlatformSearchResult:
 
     platform: str
     results: list[StructuredSearchResult] = field(default_factory=list)
+    backend: str = "unknown"
+    degraded: bool = False
+    warning: str | None = None
     error: str | None = None
 
 
@@ -132,8 +136,17 @@ class MultiChannelSearchService:
     The default instance wires up ``xiaohongshu``, ``zhihu``, and ``bilibili``.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        mediacrawler_url: str = "http://127.0.0.1:8080",
+        mediacrawler_login_type: str = "cookie",
+        mediacrawler_headless: bool = True,
+    ) -> None:
         self._registry: dict[str, SearchCollector] = {}
+        self._mediacrawler_url = mediacrawler_url
+        self._mediacrawler_login_type = mediacrawler_login_type
+        self._mediacrawler_headless = mediacrawler_headless
         self._setup_default_collectors()
 
     # ── Registry management ──────────────────
@@ -205,6 +218,34 @@ class MultiChannelSearchService:
         )
         return aggregated
 
+    async def asearch(
+        self,
+        topic: str,
+        *,
+        platforms: list[str] | None = None,
+        max_per_platform: int = _DEFAULT_MAX_PER_PLATFORM,
+    ) -> MultiChannelSearchResult:
+        """Run platform collectors concurrently without blocking the event loop."""
+        if not topic or not topic.strip():
+            return MultiChannelSearchResult(topic=topic or "")
+
+        resolved = self._resolve_platforms(platforms)
+        platform_results = await asyncio.gather(
+            *[
+                asyncio.to_thread(
+                    self._search_single,
+                    platform,
+                    topic.strip(),
+                    max_per_platform,
+                )
+                for platform in resolved
+            ]
+        )
+        return MultiChannelSearchResult(
+            topic=topic.strip(),
+            platforms=list(platform_results),
+        )
+
     def search_and_map(
         self,
         topic: str,
@@ -251,7 +292,11 @@ class MultiChannelSearchService:
                 MediaCrawlerBackend,
                 MediaCrawlerCollector,
             )
-            mc_backend = MediaCrawlerBackend()
+            mc_backend = MediaCrawlerBackend(
+                base_url=self._mediacrawler_url,
+                login_type=self._mediacrawler_login_type,
+                headless=self._mediacrawler_headless,
+            )
         except Exception:
             logger.warning(
                 "Failed to import MediaCrawlerBackend; "
@@ -358,10 +403,35 @@ class MultiChannelSearchService:
         collector = self._registry[platform]
         try:
             results = collector.search(topic, max_results=max_results)
-            return PlatformSearchResult(platform=platform, results=results)
+            return PlatformSearchResult(
+                platform=platform,
+                results=results,
+                backend=self._collector_backend_name(collector),
+                degraded=bool(getattr(collector, "last_degraded", False)),
+                warning=getattr(collector, "last_warning", None),
+            )
         except NotImplementedError:
             raise
-        except Exception:
-            msg = f"Search failed on platform '{platform}'"
+        except Exception as exc:
+            msg = f"{type(exc).__name__}: {exc}"
             logger.warning(msg, exc_info=True)
-            return PlatformSearchResult(platform=platform, error=msg)
+            return PlatformSearchResult(
+                platform=platform,
+                backend=self._collector_backend_name(collector),
+                degraded=True,
+                error=msg,
+            )
+
+    @staticmethod
+    def _collector_backend_name(collector: SearchCollector) -> str:
+        last_backend = getattr(collector, "last_backend", None)
+        if last_backend:
+            return str(last_backend)
+        backend = getattr(collector, "_backend", None)
+        name = type(backend).__name__ if backend is not None else type(collector).__name__
+        aliases = {
+            "HttpxBingCnBackend": "bing_cn",
+            "SogouZhihuBackend": "sogou_zhihu",
+            "HttpxDuckDuckGoBackend": "duckduckgo",
+        }
+        return aliases.get(name, name)

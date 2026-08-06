@@ -1,0 +1,11 @@
+.git
+.idea
+.codegraph
+.cursor
+.pytest_cache
+**/__pycache__
+**/*.pyc
+**/node_modules
+harmony
+docs
+server

@@ -17,6 +17,8 @@ import httpx
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from app.config import settings
+
 logger = logging.getLogger("aiyou.crawler")
 
 router = APIRouter()
@@ -25,7 +27,7 @@ router = APIRouter()
 # Config
 # ────────────────────────────────────────────
 
-_MC_BASE_URL = "http://localhost:8080"
+_MC_BASE_URL = settings.MEDIACRAWLER_URL.rstrip("/")
 _MC_TIMEOUT = 30
 
 
@@ -175,7 +177,7 @@ async def start_crawl(body: CrawlStartRequest):
         "crawler_type": "search",
         "keywords": body.keywords,
         "cookies": body.cookies,
-        "save_option": "jsonl",
+        "save_option": "json",
         "enable_comments": body.enable_comments,
         "enable_sub_comments": False,
         "headless": body.headless,

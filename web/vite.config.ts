@@ -13,7 +13,9 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/api': {
-        target: 'http://localhost:8000',
+        // Use IPv4 explicitly. On Windows, Node may resolve localhost to ::1
+        // while the local uvicorn process only listens on IPv4.
+        target: 'http://127.0.0.1:8000',
         changeOrigin: true,
         ws: true,
         // WebSocket 连接断开时自动重试代理

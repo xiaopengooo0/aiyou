@@ -495,6 +495,33 @@ class TravelVideoOut(BaseModel):
     key_frames: list[dict[str, Any]] | None = None
 
 
+class ContentFactOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    content_source_id: uuid.UUID
+    content_version_id: uuid.UUID
+    subject_type: str
+    subject_name: str
+    predicate: str
+    value: dict[str, Any]
+    confidence: decimal.Decimal
+    observed_at: datetime.datetime
+    valid_until: datetime.datetime | None = None
+    extractor: str
+    prompt_version: str
+    review_status: str
+    reviewed_by: uuid.UUID | None = None
+    reviewed_at: datetime.datetime | None = None
+    review_note: str | None = None
+    created_at: datetime.datetime | None = None
+
+
+class ContentFactReviewRequest(BaseModel):
+    status: str = Field(..., pattern="^(accepted|rejected|corrected|expired)$")
+    note: str | None = Field(None, max_length=2000)
+
+
 # ────────────────────────────────────────────
 # POI 证据
 # ────────────────────────────────────────────
@@ -619,14 +646,132 @@ class CollectionTaskOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
+    owner_id: uuid.UUID | None = None
     name: str
     task_type: CollectionTaskType
     status: CollectionTaskStatus
+    stage: str = "planning"
+    progress: int = 0
     target_platform: str | None = None
     config: dict[str, Any] | None = None
+    idempotency_key: str | None = None
+    parent_task_id: uuid.UUID | None = None
+    retry_mode: str | None = None
+    total_count: int = 0
+    success_count: int = 0
+    failed_count: int = 0
+    skipped_count: int = 0
+    degraded_count: int = 0
     result_summary: str | None = None
     error_message: str | None = None
     started_at: datetime.datetime | None = None
     completed_at: datetime.datetime | None = None
     created_at: datetime.datetime | None = None
+
+
+class TripDraftOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    session_id: uuid.UUID
+    status: str
+    trip_input: dict[str, Any]
+    validation: dict[str, Any]
+    confirmed_trip_id: uuid.UUID | None = None
+    created_at: datetime.datetime | None = None
+    confirmed_at: datetime.datetime | None = None
+
+
+class TripDraftConfirmOut(BaseModel):
+    draft_id: uuid.UUID
+    trip_id: uuid.UUID
+    status: str = "confirmed"
+
+
+class AgentRunOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    session_id: uuid.UUID
+    agent_type: str
+    status: str
+    model_id: str
+    max_steps: int
+    timeout_seconds: decimal.Decimal
+    step_count: int
+    error_code: str | None = None
+    started_at: datetime.datetime | None = None
+    completed_at: datetime.datetime | None = None
+
+
+class AgentStepOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    run_id: uuid.UUID
+    step_index: int
+    status: str
+    started_at: datetime.datetime | None = None
+    completed_at: datetime.datetime | None = None
+
+
+class AgentToolCallOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    run_id: uuid.UUID
+    step_id: uuid.UUID | None = None
+    call_id: str
+    tool_name: str
+    tool_version: str
+    risk_level: str
+    status: str
+    input_data: dict[str, Any] | None = None
+    output_text: str | None = None
+    result_code: str | None = None
+    retryable: bool
+    duration_ms: int | None = None
+    started_at: datetime.datetime | None = None
+    completed_at: datetime.datetime | None = None
+
+
+class AgentRunDetailOut(BaseModel):
+    run: AgentRunOut
+    steps: list[AgentStepOut]
+    tool_calls: list[AgentToolCallOut]
     updated_at: datetime.datetime | None = None
+
+
+class CollectionTaskRetryRequest(BaseModel):
+    mode: str = Field("failed_items", pattern="^(failed_items|all)$")
+
+
+class CollectionTaskItemOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    task_id: uuid.UUID
+    source_url: str
+    normalized_url: str
+    platform: str | None = None
+    stage: str
+    status: str
+    attempt_count: int
+    last_error: str | None = None
+    content_source_id: uuid.UUID | None = None
+    result_metadata: dict[str, Any] | None = None
+    started_at: datetime.datetime | None = None
+    completed_at: datetime.datetime | None = None
+    created_at: datetime.datetime | None = None
+    updated_at: datetime.datetime | None = None
+
+
+class CollectionTaskEventOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    task_id: uuid.UUID
+    event_type: str
+    stage: str | None = None
+    payload: dict[str, Any] | None = None
+    created_at: datetime.datetime | None = None
