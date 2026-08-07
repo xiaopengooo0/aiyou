@@ -1,20 +1,29 @@
 ﻿// 爱游 — 路书阅读页
+// 对齐 web/src/views/RoadbookView.vue
+// 风格徽章 + 段落卡（标题/正文/旅行提示）
 
 import { router } from '@kit.ArkUI'
 import { ApiClient } from '../service/ApiClient'
+import { RoadbookSegmentInfo } from '../model/Models'
+import { AppHeader } from '../components/AppHeader'
+import { BrandColor, BrandFont, BrandSpace, BrandRadius } from '../common/theme'
 
-interface RoadbookSegmentData {
-  id: string
-  title: string
-  content: string
-  tips: string
+// 路书风格中文映射
+function styleLabel(style: string): string {
+  switch (style) {
+    case 'practical': return '实用型'
+    case 'literary': return '文艺型'
+    case 'fun': return '趣味型'
+    default: return style || '路书'
+  }
 }
 
 @Entry
 @Component
 struct RoadbookPage {
-  @State segments: RoadbookSegmentData[] = []
+  @State segments: RoadbookSegmentInfo[] = []
   @State style: string = ''
+  @State loading: boolean = true
   private tripId: string = ''
 
   aboutToAppear() {
@@ -25,89 +34,127 @@ struct RoadbookPage {
     }
   }
 
-  async loadRoadbook() {
+  private async loadRoadbook(): Promise<void> {
+    this.loading = true
     try {
       const result = await ApiClient.getRoadbook(this.tripId)
       this.style = (result['style'] as string) || ''
       const segs = result['segments'] as Record<string, Object>[]
-      this.segments = segs ? segs.map((s) => ({
-        id: (s['id'] as string) || '',
-        title: (s['title'] as string) || '',
-        content: (s['content'] as string) || '',
-        tips: (s['tips'] as string) || '',
-      } as RoadbookSegmentData)) : []
+      this.segments = segs ? segs.map((s) => new RoadbookSegmentInfo(s)) : []
     } catch (e) {
-      console.error('Failed to load roadbook:', e)
+      this.segments = []
+    } finally {
+      this.loading = false
     }
   }
 
   build() {
     Column() {
-      // 顶部导航
-      Row() {
-        Text('< 返回')
-          .fontSize(16)
-          .fontColor('#1890ff')
-          .onClick(() => router.back())
-        Text('路书')
-          .fontSize(18)
-          .fontWeight(FontWeight.Bold)
-          .layoutWeight(1)
-          .textAlign(TextAlign.Center)
-        Text('')
-      }
-      .width('100%')
-      .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+      AppHeader({
+        title: '旅途路书',
+        actionText: this.style ? styleLabel(this.style) : '',
+        onBack: () => router.back(),
+      })
 
-      Divider()
-
-      Scroll() {
+      if (this.loading) {
         Column() {
-          ForEach(this.segments, (seg: RoadbookSegmentData) => {
-            Column() {
-              Text(seg.title)
-                .fontSize(16)
-                .fontWeight(FontWeight.Bold)
-                .margin({ bottom: 8 })
-
-              if (seg.content) {
-                Text(seg.content)
-                  .fontSize(14)
-                  .lineHeight(22)
-                  .fontColor('#333')
-              }
-
-              if (seg.tips) {
-                Row() {
-                  Text('💡 Tips')
-                    .fontSize(12)
-                    .fontWeight(FontWeight.Bold)
-                    .margin({ right: 8 })
-                  Text(seg.tips)
-                    .fontSize(13)
-                    .fontColor('#8a6d3b')
-                    .layoutWeight(1)
-                }
-                .width('100%')
-                .padding(10)
-                .backgroundColor('#fffbe6')
-                .borderRadius(6)
-                .margin({ top: 8 })
-              }
-            }
-            .width('100%')
-            .padding(16)
-            .backgroundColor('#fff')
-            .borderRadius(8)
-            .margin({ bottom: 12 })
-          })
+          Text('加载中...')
+            .fontSize(14)
+            .fontColor(BrandColor.inkSecondary)
         }
-        .padding(16)
+        .layoutWeight(1)
+        .width('100%')
+        .justifyContent(FlexAlign.Center)
+      } else if (this.segments.length === 0) {
+        Column({ space: BrandSpace.md }) {
+          Text('暂无路书内容')
+            .fontSize(BrandFont.body)
+            .fontColor(BrandColor.inkSecondary)
+          Text('可在行程详情页生成路书')
+            .fontSize(BrandFont.caption)
+            .fontColor(BrandColor.inkDisabled)
+        }
+        .layoutWeight(1)
+        .width('100%')
+        .justifyContent(FlexAlign.Center)
+      } else {
+        Scroll() {
+          Column({ space: BrandSpace.lg }) {
+            ForEach(this.segments, (seg: RoadbookSegmentInfo, index: number) => {
+              this.segmentCard(seg, index)
+            }, (seg: RoadbookSegmentInfo) => seg.id)
+          }
+          .width('100%')
+          .padding({ left: BrandSpace.lg, right: BrandSpace.lg, top: BrandSpace.lg, bottom: BrandSpace.xxl })
+        }
+        .layoutWeight(1)
+        .scrollBar(BarState.Off)
       }
-      .layoutWeight(1)
     }
-    .height('100%')
     .width('100%')
-    .backgroundColor('#f5f5f5')
+    .height('100%')
+    .backgroundColor(BrandColor.bg)
+  }
+
+  @Builder
+  segmentCard(seg: RoadbookSegmentInfo, index: number) {
+    Column({ space: BrandSpace.sm }) {
+      // 第N段 眉标
+      Text(`第 ${index + 1} 段`)
+        .fontSize(BrandFont.micro)
+        .fontColor(BrandColor.accent)
+        .letterSpacing(1)
+
+      // 衬线标题
+      Text(seg.title)
+        .fontSize(BrandFont.hero)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(BrandColor.primary)
+        .width('100%')
+
+      // 正文
+      if (seg.content) {
+        Text(seg.content)
+          .fontSize(BrandFont.body)
+          .fontColor(BrandColor.ink)
+          .lineHeight(24)
+          .width('100%')
+      }
+
+      // 旅行提示框
+      if (seg.tips) {
+        Row({ space: BrandSpace.sm }) {
+          Column() {
+            Text('提示')
+              .fontSize(BrandFont.micro)
+              .fontColor('#FFFFFF')
+              .width(24)
+              .height(24)
+              .textAlign(TextAlign.Center)
+              .borderRadius(999)
+              .backgroundColor(BrandColor.accent)
+          }
+          .width(24)
+          .height(24)
+          .alignItems(HorizontalAlign.Center)
+          .justifyContent(FlexAlign.Center)
+
+          Text(seg.tips)
+            .fontSize(BrandFont.caption)
+            .fontColor('#8a6d3b')
+            .layoutWeight(1)
+            .lineHeight(20)
+        }
+        .width('100%')
+        .padding(BrandSpace.md)
+        .backgroundColor('#FFF8E7')
+        .borderRadius(BrandRadius.md)
+        .border({ left: { width: 3, color: BrandColor.accent } })
+      }
+    }
+    .width('100%')
+    .padding(BrandSpace.lg)
+    .backgroundColor(BrandColor.surface)
+    .borderRadius(BrandRadius.lg)
   }
 }

@@ -1,15 +1,19 @@
 ﻿// 爱游 — 全局常量
 
-export const BASE_URL: string = 'https://your-server.com/api/v1'
-export const WS_BASE_URL: string = 'wss://your-server.com/api/v1'
+// 服务端地址（开发环境指向本地后端，与 web vite 代理的 http://localhost:8000 对齐）
+// 生产环境发布时切换为真实域名
+export const BASE_URL: string = 'http://localhost:8000/api/v1'
+export const WS_BASE_URL: string = 'ws://localhost:8000/api/v1'
 
-// 路由名称
-export const ROUTE_INDEX: string = 'Index'
-export const ROUTE_TRIP_DETAIL: string = 'TripDetailPage'
-export const ROUTE_ROADBOOK: string = 'RoadbookPage'
-export const ROUTE_PROFILE: string = 'ProfilePage'
-export const ROUTE_SETTINGS: string = 'SettingsPage'
+// 路由名称 —— @Entry 页面
+export const ROUTE_ROOT: string = 'RootPage'
 export const ROUTE_LOGIN: string = 'LoginPage'
+
+// Tab 索引（与 RootPage 的 Tabs 顺序对应）
+export const TAB_CHAT: number = 0
+export const TAB_TRIPS: number = 1
+export const TAB_DISCOVER: number = 2
+export const TAB_PROFILE: number = 3
 
 // 存储 Key
 export const STORAGE_TOKEN: string = 'access_token'

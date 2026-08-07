@@ -47,6 +47,10 @@ export class ApiClient {
     return http.get('/users/me')
   }
 
+  static async updateMe(data: RequestBody): Promise<Record<string, Object>> {
+    return http.put('/users/me', data)
+  }
+
   static async getPreferences(): Promise<Record<string, Object>> {
     return http.get('/users/me/preferences')
   }
@@ -63,6 +67,14 @@ export class ApiClient {
     return http.post('/users/vehicles', data)
   }
 
+  static async updateVehicle(id: string, data: RequestBody): Promise<Record<string, Object>> {
+    return http.put(`/users/vehicles/${id}`, data)
+  }
+
+  static async deleteVehicle(id: string): Promise<Record<string, Object>> {
+    return http.delete(`/users/vehicles/${id}`)
+  }
+
   // ── 行程 ──
   static async listTrips(): Promise<Record<string, Object>> {
     return http.get('/trips')
@@ -76,8 +88,78 @@ export class ApiClient {
     return http.post('/trips', data)
   }
 
+  static async updateTrip(id: string, data: RequestBody): Promise<Record<string, Object>> {
+    return http.put(`/trips/${id}`, data)
+  }
+
   static async deleteTrip(id: string): Promise<Record<string, Object>> {
     return http.delete(`/trips/${id}`)
+  }
+
+  // ── POI 搜索 ──
+  // 后端返回 POISearchResponse: { keyword, city, total, pois[] }
+  static async searchPois(keywords: string, city?: string): Promise<Record<string, Object>> {
+    let path = `/pois/search?keywords=${encodeURIComponent(keywords)}`
+    if (city) {
+      path += `&city=${encodeURIComponent(city)}`
+    }
+    return http.get(path)
+  }
+
+  // ── 推荐路线（后端返回裸数组 list[RecommendedRouteOut]）──
+  static async listRoutes(): Promise<Record<string, Object>> {
+    return http.get('/routes')
+  }
+
+  // ── 路线质量评分 ──
+  static async getRouteQuality(routeId: string): Promise<Record<string, Object>> {
+    return http.get(`/routes/${routeId}/quality`)
+  }
+
+  // ── 攻略来源（后端返回裸数组 list[ContentSourceOut]）──
+  static async getSources(sourceType?: string): Promise<Record<string, Object>> {
+    const path = sourceType ? `/content/sources?source_type=${encodeURIComponent(sourceType)}` : '/content/sources'
+    return http.get(path)
+  }
+
+  // 攻略文章（按来源 ID 过滤）
+  static async getArticles(sourceId?: string): Promise<Record<string, Object>> {
+    const path = sourceId ? `/content/articles?content_source_id=${encodeURIComponent(sourceId)}` : '/content/articles'
+    return http.get(path)
+  }
+
+  // 攻略视频（按来源 ID 过滤）
+  static async getVideos(sourceId?: string): Promise<Record<string, Object>> {
+    const path = sourceId ? `/content/videos?content_source_id=${encodeURIComponent(sourceId)}` : '/content/videos'
+    return http.get(path)
+  }
+
+  // ── 采集任务管理 ──
+  // 列表（后端返回裸数组 list[CollectionTaskOut]）
+  static async listCollectionTasks(): Promise<Record<string, Object>> {
+    return http.get('/collection/tasks')
+  }
+
+  // 创建搜索发现任务（query 参数接口）
+  static async discover(query: string, platforms?: string[], timeRange?: string): Promise<Record<string, Object>> {
+    let path = `/collection/discover?query=${encodeURIComponent(query)}`
+    if (platforms && platforms.length > 0) {
+      path += `&platforms=${platforms.map((p) => encodeURIComponent(p)).join('&platforms=')}`
+    }
+    if (timeRange) {
+      path += `&time_range=${encodeURIComponent(timeRange)}`
+    }
+    return http.post(path, {} as RequestBody)
+  }
+
+  // 取消任务
+  static async cancelCollectionTask(taskId: string): Promise<Record<string, Object>> {
+    return http.post(`/collection/tasks/${taskId}/cancel`, {} as RequestBody)
+  }
+
+  // 重试任务
+  static async retryCollectionTask(taskId: string, mode: string = 'failed'): Promise<Record<string, Object>> {
+    return http.post(`/collection/tasks/${taskId}/retry?mode=${encodeURIComponent(mode)}`, {} as RequestBody)
   }
 
   // ── 路书 ──
@@ -101,5 +183,10 @@ export class ApiClient {
 
   static async getMessages(sessionId: string): Promise<Record<string, Object>> {
     return http.get(`/chat/sessions/${sessionId}/messages`)
+  }
+
+  // 确认行程草稿，创建正式行程
+  static async confirmTripDraft(draftId: string): Promise<Record<string, Object>> {
+    return http.post(`/chat/drafts/${draftId}/confirm`, {} as RequestBody)
   }
 }

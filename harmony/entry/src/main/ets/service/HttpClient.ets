@@ -3,10 +3,24 @@
 import { http } from '@kit.NetworkKit'
 import { BASE_URL, STORAGE_TOKEN } from '../common/constants'
 import { preferences } from '@kit.ArkData'
+import { common } from '@kit.AbilityKit'
 
+// 通用请求体接口，子接口继承此接口
 export interface RequestBody {
-  // 通用请求体接口，子接口继承此接口
 }
+
+// HTTP 错误类型，便于上层区分处理
+export class HttpError extends Error {
+  readonly statusCode: number
+  constructor(statusCode: number, message: string) {
+    super(message)
+    this.statusCode = statusCode
+    this.name = 'HttpError'
+  }
+}
+
+// 401 未授权事件名（EventHub 总线）
+export const EVENT_UNAUTHORIZED: string = 'app:unauthorized'
 
 export class HttpClient {
   private static instance: HttpClient
@@ -26,6 +40,22 @@ export class HttpClient {
       return await pref.get(STORAGE_TOKEN, '') as string
     } catch (e) {
       return ''
+    }
+  }
+
+  // 401 时清 token 并通过 EventHub 广播，由 UI 层（RootPage）响应跳登录
+  private async handleUnauthorized(): Promise<void> {
+    try {
+      const context = getContext(this)
+      const pref = await preferences.getPreferences(context, 'app_storage')
+      await pref.delete(STORAGE_TOKEN)
+      await pref.delete('refresh_token')
+      await pref.flush()
+      // 通过 ability context 的 EventHub 广播事件
+      const abilityContext = context as common.UIAbilityContext
+      abilityContext.eventHub.emit(EVENT_UNAUTHORIZED, true)
+    } catch (e) {
+      // 忽略清理失败
     }
   }
 
@@ -54,9 +84,25 @@ export class HttpClient {
       const response = await httpRequest.request(url, options)
       if (response.responseCode === 200 || response.responseCode === 201) {
         return response.result as Record<string, Object>
-      } else {
-        throw new Error(`HTTP ${response.responseCode}`)
       }
+      // 401：token 失效，清凭据并广播，让上层跳登录
+      if (response.responseCode === 401) {
+        await this.handleUnauthorized()
+        throw new HttpError(401, '登录已失效，请重新登录')
+      }
+      // 其它非 2xx
+      let detail: string = `HTTP ${response.responseCode}`
+      try {
+        const body = response.result as Record<string, Object>
+        if (body && body['detail']) {
+          detail = body['detail'] as string
+        } else if (body && body['message']) {
+          detail = body['message'] as string
+        }
+      } catch (e) {
+        // result 非 JSON，保留默认 detail
+      }
+      throw new HttpError(response.responseCode, detail)
     } finally {
       httpRequest.destroy()
     }
